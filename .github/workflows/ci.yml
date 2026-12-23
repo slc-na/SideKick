@@ -1,0 +1,104 @@
+name: SideKick CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+jobs:
+  lint-and-syntax:
+    name: Lint & Script Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Bash syntax across scripts
+        run: |
+          set -e
+          checked=0
+          for f in \
+            sbin/* \
+            bin/* \
+            scripts/sbin/* \
+            conf/drbl-ocs.conf \
+            setup/files/ocs/ocs-live.d/* \
+            setup/files/ocs/live-hook/start-ocs-live \
+            setup/files/ocs/live-hook/stop-ocs-live \
+            build-iso/*.sh \
+            tests/*.sh; do
+            [ -f "$f" ] || continue
+            if [ "$f" = "conf/drbl-ocs.conf" ] || head -n 1 "$f" | grep -qE '^#!.*bash'; then
+              bash -n "$f"
+              checked=$((checked + 1))
+            fi
+          done
+          echo "Verified Bash syntax on $checked files."
+
+      - name: Check Python syntax
+        run: |
+          python3 -B -m py_compile sbin/sidekick-web bin/gen-torrent-from-ptcl
+          echo "Verified Python syntax."
+
+      - name: Check PowerShell syntax (build-iso/build.ps1)
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            "build-iso/build.ps1", [ref]$tokens, [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "Verified PowerShell syntax (0 errors)."
+
+      - name: Check Unix LF line endings on SideKick scripts
+        run: |
+          set -e
+          fail=0
+          for f in sbin/sidekick-web build-iso/repack-iso.sh build-iso/build.sh tests/test-sidekick.sh; do
+            if grep -q $'\r' "$f"; then
+              echo "FAIL: CRLF line endings detected in $f" >&2
+              fail=1
+            fi
+          done
+          exit $fail
+
+  sidekick-tests:
+    name: SideKick Unit & Integration Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-syntax
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run SideKick test suite
+        run: bash tests/test-sidekick.sh
+
+  docker-iso-builder:
+    name: ISO Builder Docker Image Check
+    runs-on: ubuntu-latest
+    needs: lint-and-syntax
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build sidekick-iso-builder image
+        run: docker build -t sidekick-iso-builder:ci ./build-iso
+
+      - name: Verify builder toolchain inside image
+        run: |
+          docker run --rm --entrypoint /bin/bash sidekick-iso-builder:ci -c '
+            set -e
+            for tool in xorriso mksquashfs unsquashfs dos2unix make rsync perl; do
+              command -v "$tool" >/dev/null
+              echo "OK: $tool -> $(command -v "$tool")"
+            done
+            test -x /builder/repack-iso.sh
+            bash -n /builder/repack-iso.sh
+            echo "Builder container toolchain verified."
+          '
