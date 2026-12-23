@@ -1,5 +1,28 @@
+SideKick
+========
+Forked from Clonezilla for SLC-specific imaging and mass-deployment workflows.
+
+Key Customizations
+------------------
+- SideKick branding across TUI dialogs, boot hooks, and ISO boot menus (GRUB/Syslinux)
+- SideKick Lite Server Web Monitor (`sbin/sidekick-web`, port 8080, Python 3 stdlib)
+- Containerized Hybrid BIOS + UEFI ISO repacker (`build-iso/`) for Docker/Podman
+- Self-contained test suite (`tests/test-sidekick.sh`) and GitHub Actions CI (`.github/workflows/ci.yml`)
+
+Quick Start
+-----------
+1. Build a bootable ISO (place an official Clonezilla Live ISO in `build-iso/base/`):
+   Windows PowerShell:  .\build-iso\build.ps1            (or add -Fast for zstd)
+   Git Bash / Linux:    ./build-iso/build.sh
+   See `build-iso/README.md` for all options.
+
+2. Run the test suite:
+   bash tests/test-sidekick.sh
+
+Upstream Information
+--------------------
 Package: clonezilla
-License: GPL
+License: GPL-2.0+ (see LICENSE)
 Description: A partition or disk imaging/cloning tool
  Clonezilla, based on DRBL, Partclone, and udpcast, allows you to do bare metal backup and recovery. Two types of Clonezilla are available, Clonezilla live and Clonezilla SE (Server Edition). Clonezilla live is suitable for single machine backup and restore. While Clonezilla SE is for massive deployment, it can clone many (40 plus!) computers simultaneously.
  For more info, check https://clonezilla.org.
