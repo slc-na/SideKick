@@ -1,0 +1,5 @@
+# ISO builder artifacts (large binaries - do not commit)
+build-iso/base/*.iso
+build-iso/out/
+*.iso
+*.squashfs
