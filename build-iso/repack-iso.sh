@@ -10,7 +10,7 @@ SRC_DIR="${SRC_DIR:-/src}"
 OVERLAY_DIR="${OVERLAY_DIR:-/overlay}"
 COMPRESSION="${COMPRESSION:-xz}"
 EXPORT_SQUASHFS="${EXPORT_SQUASHFS:-no}"
-VOLID="${VOLID:-SideKick}"
+VOLID="${VOLID:-SIDEKICK}"
 BRAND_NAME="${BRAND_NAME:-SideKick}"
 SKIP_SYNTAX_CHECK="${SKIP_SYNTAX_CHECK:-no}"
 
@@ -50,15 +50,17 @@ rsync -a \
   --exclude='*.squashfs' \
   "$SRC_DIR/" "$WORKDIR/src/"
 
-# dos2unix automatically skips binary files safely
+# Strip CRLF -> LF on all non-NUL text/script files (uses perl so scripts
+# containing literal control bytes like ASCII BEL 0x07 in ocs-live-boot-menu
+# are still normalized, while real binaries containing NUL bytes are skipped).
 find "$WORKDIR/src/sbin" \
      "$WORKDIR/src/bin" \
      "$WORKDIR/src/scripts" \
      "$WORKDIR/src/conf" \
      "$WORKDIR/src/setup/files/ocs" \
      "$WORKDIR/src/samples" \
-     -type f -exec dos2unix -q {} + 2>/dev/null || true
-dos2unix -q "$WORKDIR/src/Makefile" 2>/dev/null || true
+     -type f -exec perl -0777 -i -pe 's/\r\n/\n/g if index($_, "\0") == -1' {} +
+perl -0777 -i -pe 's/\r\n/\n/g if index($_, "\0") == -1' "$WORKDIR/src/Makefile"
 
 # 2. Optional bash syntax check so typos fail fast before repacking squashfs
 if [ "$SKIP_SYNTAX_CHECK" != "yes" ]; then
@@ -84,11 +86,16 @@ else
   log "2/7 Skipping Bash syntax check."
 fi
 
-# 3. Locate and extract filesystem.squashfs from base ISO
-log "3/7 Extracting filesystem.squashfs from base ISO..."
+# 3. Scan ISO file list once, then locate and extract filesystem.squashfs
+log "3/7 Scanning base ISO and extracting filesystem.squashfs..."
+xorriso -indev "$BASE_ISO" -find / 2>/dev/null | sed -e "s|^'||; s|'$||" > "$WORKDIR/iso-files.list"
+iso_has_file() {
+  grep -Fxq "$1" "$WORKDIR/iso-files.list"
+}
+
 SQUASH_ISO_PATH=""
 for candidate in /live/filesystem.squashfs /casper/filesystem.squashfs; do
-  if xorriso -indev "$BASE_ISO" -ls "$candidate" >/dev/null 2>&1; then
+  if iso_has_file "$candidate"; then
     SQUASH_ISO_PATH="$candidate"
     break
   fi
@@ -265,7 +272,7 @@ for bootcfg in /boot/grub/grub.cfg /syslinux/syslinux.cfg /syslinux/isolinux.cfg
   if [ -d "$OVERLAY_DIR" ] && [ -f "$OVERLAY_DIR/$rel_boot" ]; then
     continue
   fi
-  if xorriso -indev "$BASE_ISO" -ls "$bootcfg" >/dev/null 2>&1; then
+  if iso_has_file "$bootcfg"; then
     mkdir -p "$WORKDIR/bootcfg/$(dirname "$rel_boot")"
     xorriso -osirrox on -indev "$BASE_ISO" -extract "$bootcfg" "$WORKDIR/bootcfg/$rel_boot" >/dev/null 2>&1
     case "$bootcfg" in
@@ -316,7 +323,7 @@ if [ -d "$OVERLAY_DIR" ]; then
     dos2unix -q "$WORKDIR/overlay/$rel" 2>/dev/null || true
     iso_target="/$rel"
     log "Adding ISO overlay file: $iso_target"
-    if xorriso -indev "$BASE_ISO" -ls "$iso_target" >/dev/null 2>&1; then
+    if iso_has_file "$iso_target"; then
       XORRISO_EXTRA+=(-rm "$iso_target" --)
     fi
     XORRISO_EXTRA+=(-map "$WORKDIR/overlay/$rel" "$iso_target")
@@ -328,8 +335,7 @@ fi
 for sumspec in "b3sum.txt:b3sum" "md5sum.txt:md5sum" "sha256sum.txt:sha256sum"; do
   sumfile="${sumspec%%:*}"
   sumtool="${sumspec##*:}"
-  if command -v "$sumtool" >/dev/null 2>&1 && \
-     xorriso -indev "$BASE_ISO" -ls "/$sumfile" >/dev/null 2>&1; then
+  if command -v "$sumtool" >/dev/null 2>&1 && iso_has_file "/$sumfile"; then
     log "Updating /$sumfile checksum manifest..."
     xorriso -osirrox on -indev "$BASE_ISO" -extract "/$sumfile" "$WORKDIR/$sumfile" >/dev/null 2>&1
     for entry in "${UPDATED_FILES[@]}"; do
@@ -349,16 +355,21 @@ if [ -n "$VOLID" ]; then
   XORRISO_EXTRA+=(-volid "$VOLID")
 fi
 
-TMP_OUT_ISO="$OUT_DIR/.tmp-$(basename "$OUT_ISO")"
-rm -f "$TMP_OUT_ISO"
+# Build the ISO on fast container-local Linux storage first, then copy out
+LOCAL_ISO="$WORKDIR/output.iso"
+rm -f "$LOCAL_ISO"
 
 xorriso \
   -indev "$BASE_ISO" \
-  -outdev "$TMP_OUT_ISO" \
+  -outdev "$LOCAL_ISO" \
   -boot_image any replay \
   -compliance no_emul_toc \
   "${XORRISO_EXTRA[@]}" \
   -commit
 
+TMP_OUT_ISO="$OUT_DIR/.tmp-$(basename "$OUT_ISO")"
+rm -f "$TMP_OUT_ISO"
+log "Copying built ISO to $OUT_ISO..."
+cp -f "$LOCAL_ISO" "$TMP_OUT_ISO"
 mv -f "$TMP_OUT_ISO" "$OUT_ISO"
 log "SUCCESS! ISO ready at: $OUT_ISO ($(du -h "$OUT_ISO" | awk '{print $1}'))"

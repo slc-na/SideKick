@@ -22,7 +22,7 @@ param(
     [string]$Compression = "xz",
     [switch]$Fast,
     [switch]$ExportSquashfs,
-    [string]$VolumeLabel = "SideKick",
+    [string]$VolumeLabel = "SIDEKICK",
     [string]$BrandName = "SideKick",
     [ValidateSet("auto", "docker", "podman")]
     [string]$Engine = "auto",
