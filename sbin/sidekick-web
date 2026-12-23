@@ -1,0 +1,1254 @@
+#!/usr/bin/env python3
+# Author: Haku (SK19-2)
+# License: GPL
+# Description:
+#   2026/12/23 the first version, simple web server to monitorin progress of clients, and show the log files.
+
+# Reference: 
+#  perldoc IO::Select
+#  perldoc IO::Socket:INET
+#
+#  2005/1/20
+#  Steven Shiau modified the following to meet 
+#  DRBL for RedHat/Fedora/Mandrake
+#  tftpboot => '/tftpboot/nbi_img',
+
+#  2005/3/30
+#  use udp-cast, so we won't deal with client_to_wait or time_to_wait, let udp-cast takes are of that!
+#  2013/09/21
+#  Adding help messages.
+"""
+SideKick Lite Server Web Monitor
+Zero-dependency Python 3 stdlib web dashboard for monitoring SideKick Lite Server
+mass deployments (Multicast, Broadcast, BitTorrent/Ezio, and Interactive Netboot).
+
+Works offline in closed LAN environments (all CSS, SVG, and JS are self-contained).
+Run with --demo on Windows/macOS/Linux to preview the live dashboard UI.
+"""
+
+import argparse
+import collections
+import datetime
+import html
+import json
+import math
+import os
+import platform
+import random
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+
+LOG_SOURCES = {
+    "jobs": ("Client Jobs", "/var/log/clonezilla/clonezilla-jobs.log"),
+    "feed": ("Lite Server Feed", "/var/log/clonezilla/ocs-live-feed-img.log"),
+    "ocsmgrd": ("ocsmgrd Daemon", "/var/log/clonezilla/ocsmgrd.log"),
+    "ezio": ("BitTorrent / Ezio", "/var/log/clonezilla/ezio-seeding.log"),
+    "http": ("HTTP Access (lighttpd)", "/var/log/lighttpd/access.log"),
+}
+
+LEASE_CANDIDATES = [
+    "/var/lib/misc/dnsmasq.leases",
+    "/var/lib/dnsmasq/dnsmasq.leases",
+    "/tmp/dnsmasq.leases",
+]
+
+CLIENT_CONF_PATH = "/var/www/html/ocs-client-run.conf"
+
+
+def safe_read_text(path: str, max_bytes: int = 512_000) -> str:
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return ""
+        size = p.stat().st_size
+        with p.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            data = fh.read()
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def tail_lines(path: str, limit: int = 200) -> list:
+    text = safe_read_text(path, max_bytes=262_144)
+    if not text:
+        return []
+    lines = text.splitlines()
+    return lines[-limit:]
+
+
+def detect_primary_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+
+
+def detect_default_iface() -> str:
+    if platform.system() != "Linux":
+        return "eth0"
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh.readlines()[1:]:
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1] == "00000000":
+                    return parts[0]
+    except OSError:
+        pass
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh.readlines()[2:]:
+                if ":" in line:
+                    iface = line.split(":", 1)[0].strip()
+                    if iface and iface != "lo":
+                        return iface
+    except OSError:
+        pass
+    return "eth0"
+
+
+def read_proc_net_bytes(iface: str):
+    """Return (rx_bytes, tx_bytes) for iface from /proc/net/dev, or (0, 0)."""
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh.readlines()[2:]:
+                if ":" not in line:
+                    continue
+                name, rest = line.split(":", 1)
+                if name.strip() == iface:
+                    cols = rest.split()
+                    if len(cols) >= 9:
+                        return int(cols[0]), int(cols[8])
+    except (OSError, ValueError):
+        pass
+    return 0, 0
+
+
+def read_running_processes() -> set:
+    """Scan /proc/<pid>/comm and cmdline on Linux without spawning subprocesses."""
+    names = set()
+    if platform.system() != "Linux":
+        return names
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                comm_path = os.path.join(entry.path, "comm")
+                with open(comm_path, "r", encoding="utf-8", errors="replace") as fh:
+                    comm = fh.read().strip()
+                    if comm:
+                        names.add(comm)
+                cmd_path = os.path.join(entry.path, "cmdline")
+                with open(cmd_path, "rb") as fh:
+                    raw = fh.read().decode("utf-8", errors="replace")
+                    if raw:
+                        first_parts = raw.split("\x00")[:3]
+                        for part in first_parts:
+                            base = os.path.basename(part)
+                            if base:
+                                names.add(base)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return names
+
+
+def read_system_stats() -> dict:
+    mem_total_kb = 0
+    mem_avail_kb = 0
+    uptime_sec = 0.0
+    load_1m = 0.0
+
+    if platform.system() == "Linux":
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        mem_total_kb = int(line.split()[1])
+                    elif line.startswith("MemAvailable:"):
+                        mem_avail_kb = int(line.split()[1])
+        except (OSError, ValueError):
+            pass
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8", errors="replace") as fh:
+                uptime_sec = float(fh.read().split()[0])
+        except (OSError, ValueError):
+            pass
+        try:
+            with open("/proc/loadavg", "r", encoding="utf-8", errors="replace") as fh:
+                load_1m = float(fh.read().split()[0])
+        except (OSError, ValueError):
+            pass
+
+    mem_total_mb = round(mem_total_kb / 1024, 1) if mem_total_kb else 0.0
+    mem_used_mb = round((mem_total_kb - mem_avail_kb) / 1024, 1) if mem_total_kb else 0.0
+    mem_pct = round((mem_used_mb / mem_total_mb) * 100, 1) if mem_total_mb > 0 else 0.0
+
+    return {
+        "mem_total_mb": mem_total_mb,
+        "mem_used_mb": mem_used_mb,
+        "mem_pct": mem_pct,
+        "load_1m": round(load_1m, 2),
+        "cpu_count": os.cpu_count() or 1,
+        "uptime_sec": int(uptime_sec),
+    }
+
+
+def parse_client_run_conf(mode_hint: str = "") -> dict:
+    raw = safe_read_text(CLIENT_CONF_PATH, max_bytes=32_768)
+    kv = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip().strip('"').strip("'")
+        kv[k.strip()] = v
+
+    ocs_sr_opt = kv.get("ocs_sr_opt", "")
+    image = kv.get("img_prefix", "")
+    target_dev = kv.get("ocs_restore_dev", "")
+
+    protocol = mode_hint.lower() if mode_hint else ""
+    action = ""
+    if "bt_restoredisk" in ocs_sr_opt:
+        protocol = protocol or "bittorrent"
+        action = "restoredisk"
+    elif "bt_restoreparts" in ocs_sr_opt:
+        protocol = protocol or "bittorrent"
+        action = "restoreparts"
+    elif "multicast_restoredisk" in ocs_sr_opt:
+        protocol = protocol or "multicast"
+        action = "restoredisk"
+    elif "multicast_restoreparts" in ocs_sr_opt:
+        protocol = protocol or "multicast"
+        action = "restoreparts"
+    elif mode_hint == "interactive-client":
+        protocol = "interactive"
+        action = "netboot"
+
+    return {
+        "active": bool(image or mode_hint),
+        "image": image or ("Interactive Netboot" if protocol == "interactive" else "Waiting for job..."),
+        "target_dev": target_dev or "-",
+        "protocol": protocol or "standby",
+        "action": action or "-",
+        "ocs_sr_opt": ocs_sr_opt,
+    }
+
+
+def parse_clients() -> list:
+    """
+    Correlate DHCP leases, lighttpd HTTP requests, and ocsmgrd completion reports
+    to build an accurate lifecycle view of every connected client.
+    """
+    clients = {}
+
+    def ensure_client(ip: str) -> dict:
+        if ip not in clients:
+            clients[ip] = {
+                "ip": ip,
+                "mac": "-",
+                "hostname": "-",
+                "status": "leased",
+                "stats": "Waiting for boot...",
+                "last_seen": "-",
+                "rank": 1,
+            }
+        return clients[ip]
+
+    # 1. DHCP leases from dnsmasq
+    for lease_path in LEASE_CANDIDATES:
+        text = safe_read_text(lease_path, max_bytes=131_072)
+        if not text:
+            continue
+        for line in text.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 4:
+                ts_str, mac, ip, host = parts[0], parts[1], parts[2], parts[3]
+                c = ensure_client(ip)
+                c["mac"] = mac.lower()
+                if host and host != "*":
+                    c["hostname"] = host
+                if ts_str.isdigit() and int(ts_str) > 0:
+                    c["last_seen"] = datetime.datetime.fromtimestamp(int(ts_str)).strftime("%H:%M:%S")
+        break
+
+    # 2. lighttpd access log: distinguish booting (squashfs) vs cloning (conf/tarball)
+    http_text = safe_read_text(LOG_SOURCES["http"][1], max_bytes=262_144)
+    http_re = re.compile(
+        r'^(\d+\.\d+\.\d+\.\d+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"[A-Z]+\s+([^"\s]+)'
+    )
+    for line in http_text.splitlines():
+        m = http_re.match(line)
+        if not m:
+            continue
+        ip, ts_raw, req_path = m.group(1), m.group(2), m.group(3)
+        if ip.startswith("127."):
+            continue
+        c = ensure_client(ip)
+        time_part = ts_raw.split(":", 1)[1].split(" ", 1)[0] if ":" in ts_raw else ts_raw
+        c["last_seen"] = time_part
+        if "ocs-client-run.conf" in req_path or "img-wo-fs.tar.xz" in req_path:
+            if c["rank"] < 3:
+                c["status"] = "cloning"
+                c["stats"] = "Fetched job metadata; receiving image stream"
+                c["rank"] = 3
+        elif "filesystem.squashfs" in req_path or "vmlinuz" in req_path or "initrd" in req_path:
+            if c["rank"] < 2:
+                c["status"] = "booting"
+                c["stats"] = "Loading SideKick Live OS over HTTP"
+                c["rank"] = 2
+
+    # 3. ocsmgrd job completion log
+    # Format: 2026-1223-1815, client 192.168.169.15 (00:0c:29:1d:9a:d1) finished restoring. Stats: ...
+    jobs_text = safe_read_text(LOG_SOURCES["jobs"][1], max_bytes=262_144)
+    job_re = re.compile(
+        r'^([^,]+),\s+client\s+(\S+)\s+\(([^)]*)\)\s+finished restoring\.\s+Stats:\s*(.*)$',
+        re.IGNORECASE,
+    )
+    for line in jobs_text.splitlines():
+        m = job_re.match(line.strip())
+        if not m:
+            continue
+        ts_raw, ip, mac, stats = m.group(1).strip(), m.group(2).strip(), m.group(3).strip(), m.group(4).strip()
+        c = ensure_client(ip)
+        if mac:
+            c["mac"] = mac.lower()
+        c["last_seen"] = ts_raw
+        c["stats"] = stats or "Completed"
+        lower_stats = stats.lower()
+        if "fail" in lower_stats or "error" in lower_stats:
+            c["status"] = "failed"
+            c["rank"] = 4
+        else:
+            c["status"] = "completed"
+            c["rank"] = 5
+
+    def ip_sort_key(item):
+        try:
+            return tuple(int(x) for x in item["ip"].split("."))
+        except ValueError:
+            return (999, 999, 999, 999)
+
+    result = sorted(clients.values(), key=ip_sort_key)
+    for item in result:
+        item.pop("rank", None)
+    return result
+
+
+class TelemetryCollector:
+    """Background sampler for live network throughput (and optional demo simulation)."""
+
+    def __init__(self, iface: str, server_ip: str, web_port: int, mode_hint: str, demo: bool = False):
+        self.iface = iface
+        self.server_ip = server_ip
+        self.web_port = web_port
+        self.mode_hint = mode_hint
+        self.demo = demo
+        self.started_at = time.time()
+        self.lock = threading.Lock()
+        self.history = collections.deque(maxlen=60)
+        self.tx_mbps = 0.0
+        self.rx_mbps = 0.0
+        self.tx_total = 0
+        self.rx_total = 0
+        self._stop = threading.Event()
+        self._base_rx, self._base_tx = read_proc_net_bytes(self.iface)
+        self._prev_rx, self._prev_tx = self._base_rx, self._base_tx
+        self._prev_ts = time.time()
+
+        # Demo simulation state
+        self._demo_clients = []
+        self._demo_logs = {k: [] for k in LOG_SOURCES}
+        if self.demo:
+            self._init_demo()
+
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _init_demo(self):
+        rng = random.Random(42)
+        base_hosts = [
+            "LAB-PC-01", "LAB-PC-02", "LAB-PC-03", "LAB-PC-04",
+            "LAB-PC-05", "LAB-PC-06", "LAB-PC-07", "LAB-PC-08",
+            "LAB-PC-09", "LAB-PC-10", "LAB-PC-11", "LAB-PC-12",
+        ]
+        for idx, host in enumerate(base_hosts, start=1):
+            mac = f"00:1a:2b:4c:5d:{idx:02x}"
+            ip = f"192.168.169.{10 + idx}"
+            if idx <= 5:
+                status = "completed"
+                mins = round(rng.uniform(3.8, 5.4), 2)
+                stats = f"/dev/nvme0n1p1 /dev/nvme0n1p3 success {mins} mins;"
+                progress = 100.0
+            elif idx <= 10:
+                status = "cloning"
+                progress = rng.uniform(38.0, 84.0)
+                stats = f"Receiving BitTorrent pieces ({progress:.0f}%)"
+            elif idx == 11:
+                status = "booting"
+                progress = 12.0
+                stats = "Loading SideKick Live OS over HTTP"
+            else:
+                status = "leased"
+                progress = 0.0
+                stats = "DHCP lease assigned; awaiting PXE boot"
+            self._demo_clients.append({
+                "ip": ip,
+                "mac": mac,
+                "hostname": host,
+                "status": status,
+                "stats": stats,
+                "last_seen": datetime.datetime.now().strftime("%H:%M:%S"),
+                "_progress": progress,
+            })
+
+        now_s = datetime.datetime.now().strftime("%Y-%m%d-%H%M")
+        self._demo_logs["feed"] = [
+            f"[{now_s}] SideKick Lite Server started on interface {self.iface} ({self.server_ip})",
+            f"[{now_s}] DHCP service (dnsmasq) active for 192.168.169.1 - 192.168.169.254",
+            f"[{now_s}] Preparing /var/www/html/img-wo-fs.tar.xz and ocs-client-run.conf",
+            f"[{now_s}] BitTorrent tracker (opentracker) & ezio seeder active for win11-lab-2026",
+            f"[{now_s}] SideKick Web Monitor listening on http://{self.server_ip}:{self.web_port}/",
+        ]
+        self._demo_logs["ocsmgrd"] = [
+            f"{now_s}:server started on port 6461",
+        ]
+        self._demo_logs["jobs"] = [
+            f"{now_s}, Start SideKick job logging.",
+        ]
+        for c in self._demo_clients:
+            if c["status"] == "completed":
+                self._demo_logs["jobs"].append(
+                    f"{now_s}, client {c['ip']} ({c['mac']}) finished restoring. Stats: {c['stats']}"
+                )
+        self._demo_logs["ezio"] = [
+            "ezio-seeder: seeding win11-lab-2026/nvme0n1p3.torrent (peers: 5, upload: 842 Mbps)",
+        ]
+        self._demo_logs["http"] = [
+            f'192.168.169.20 - - [{datetime.datetime.now().strftime("%d/%b/%Y:%H:%M:%S")} +0000] "GET /ocs-client-run.conf HTTP/1.1" 200 184',
+            f'192.168.169.21 - - [{datetime.datetime.now().strftime("%d/%b/%Y:%H:%M:%S")} +0000] "GET /Clonezilla-live-filesystem.squashfs HTTP/1.1" 200 381920144',
+        ]
+        # Pre-seed 20 seconds of chart history
+        now_t = time.time()
+        self.tx_total = int(28.4 * (1024 ** 3))
+        self.rx_total = int(0.6 * (1024 ** 3))
+        for i in range(20, 0, -1):
+            tx = round(740 + 140 * math.sin(i / 3.0) + random.uniform(-25, 25), 1)
+            rx = round(14 + random.uniform(-4, 6), 1)
+            self.history.append({
+                "ts": datetime.datetime.fromtimestamp(now_t - i).strftime("%H:%M:%S"),
+                "tx_mbps": max(0.0, tx),
+                "rx_mbps": max(0.0, rx),
+            })
+
+    def _tick_demo(self):
+        now_str = datetime.datetime.now().strftime("%H:%M:%S")
+        now_log = datetime.datetime.now().strftime("%Y-%m%d-%H%M")
+        active_cloning = 0
+        for c in self._demo_clients:
+            if c["status"] == "cloning":
+                active_cloning += 1
+                c["_progress"] = min(100.0, c["_progress"] + random.uniform(0.6, 1.8))
+                c["last_seen"] = now_str
+                if c["_progress"] >= 100.0:
+                    mins = round(random.uniform(4.1, 6.2), 2)
+                    c["status"] = "completed"
+                    c["stats"] = f"/dev/nvme0n1p1 /dev/nvme0n1p3 success {mins} mins;"
+                    self._demo_logs["jobs"].append(
+                        f"{now_log}, client {c['ip']} ({c['mac']}) finished restoring. Stats: {c['stats']}"
+                    )
+                    self._demo_logs["ocsmgrd"].append(f"{now_log}:connection closed: {c['ip']}")
+                else:
+                    c["stats"] = f"Receiving BitTorrent pieces ({c['_progress']:.0f}%)"
+            elif c["status"] == "booting":
+                c["_progress"] += random.uniform(3.0, 6.5)
+                c["last_seen"] = now_str
+                if c["_progress"] >= 35.0:
+                    c["status"] = "cloning"
+                    c["stats"] = "Fetched job metadata; receiving image stream"
+                    self._demo_logs["http"].append(
+                        f'{c["ip"]} - - [{datetime.datetime.now().strftime("%d/%b/%Y:%H:%M:%S")} +0000] "GET /ocs-client-run.conf HTTP/1.1" 200 184'
+                    )
+            elif c["status"] == "leased" and random.random() < 0.08:
+                c["status"] = "booting"
+                c["last_seen"] = now_str
+                c["stats"] = "Loading SideKick Live OS over HTTP"
+
+        if active_cloning > 0:
+            tx = round(min(940.0, 220.0 * active_cloning + random.uniform(-45, 55)), 1)
+            rx = round(4.5 * active_cloning + random.uniform(1.0, 6.0), 1)
+        else:
+            tx = round(random.uniform(0.4, 2.5), 1)
+            rx = round(random.uniform(0.1, 0.8), 1)
+
+        self.tx_mbps = max(0.0, tx)
+        self.rx_mbps = max(0.0, rx)
+        self.tx_total += int((self.tx_mbps * 1_000_000) / 8)
+        self.rx_total += int((self.rx_mbps * 1_000_000) / 8)
+        self.history.append({
+            "ts": now_str,
+            "tx_mbps": self.tx_mbps,
+            "rx_mbps": self.rx_mbps,
+        })
+
+    def _loop(self):
+        while not self._stop.wait(1.0):
+            with self.lock:
+                if self.demo:
+                    self._tick_demo()
+                    continue
+                now = time.time()
+                dt = max(0.1, now - self._prev_ts)
+                rx, tx = read_proc_net_bytes(self.iface)
+                d_rx = max(0, rx - self._prev_rx)
+                d_tx = max(0, tx - self._prev_tx)
+                self.rx_mbps = round((d_rx * 8.0) / (dt * 1_000_000.0), 2)
+                self.tx_mbps = round((d_tx * 8.0) / (dt * 1_000_000.0), 2)
+                self.rx_total = max(0, rx - self._base_rx)
+                self.tx_total = max(0, tx - self._base_tx)
+                self._prev_rx, self._prev_tx, self._prev_ts = rx, tx, now
+                self.history.append({
+                    "ts": datetime.datetime.now().strftime("%H:%M:%S"),
+                    "tx_mbps": self.tx_mbps,
+                    "rx_mbps": self.rx_mbps,
+                })
+
+    def stop(self):
+        self._stop.set()
+
+    def get_status(self) -> dict:
+        with self.lock:
+            history = list(self.history)
+            net_snapshot = {
+                "iface": self.iface,
+                "tx_mbps": self.tx_mbps,
+                "rx_mbps": self.rx_mbps,
+                "tx_total_bytes": self.tx_total,
+                "rx_total_bytes": self.rx_total,
+                "history": history,
+            }
+            if self.demo:
+                clients = [
+                    {k: v for k, v in c.items() if not k.startswith("_")}
+                    for c in self._demo_clients
+                ]
+                job = {
+                    "active": True,
+                    "image": "win11-lab-2026",
+                    "target_dev": "nvme0n1",
+                    "protocol": self.mode_hint or "bittorrent",
+                    "action": "restoredisk",
+                    "ocs_sr_opt": "--ocsroot /tmp/ -l en_US.UTF-8 --batch -g auto -e1 auto -e2 -r -j2 -k0 -p reboot -scr bt_restoredisk",
+                }
+                services = {
+                    "lighttpd": True,
+                    "dnsmasq": True,
+                    "ocsmgrd": True,
+                    "udp-sender": False,
+                    "ezio": True,
+                    "opentracker": True,
+                }
+                sys_stats = {
+                    "mem_total_mb": 8192.0,
+                    "mem_used_mb": 1480.5,
+                    "mem_pct": 18.1,
+                    "load_1m": round(0.85 + random.uniform(-0.1, 0.2), 2),
+                    "cpu_count": os.cpu_count() or 4,
+                    "uptime_sec": int(time.time() - self.started_at) + 742,
+                }
+            else:
+                clients = parse_clients()
+                job = parse_client_run_conf(self.mode_hint)
+                procs = read_running_processes()
+                services = {
+                    "lighttpd": "lighttpd" in procs,
+                    "dnsmasq": "dnsmasq" in procs,
+                    "ocsmgrd": "ocsmgrd" in procs,
+                    "udp-sender": "udp-sender" in procs,
+                    "ezio": ("ezio" in procs or "ezio-static" in procs),
+                    "opentracker": "opentracker" in procs,
+                }
+                sys_stats = read_system_stats()
+
+        summary = {
+            "total": len(clients),
+            "completed": sum(1 for c in clients if c["status"] == "completed"),
+            "cloning": sum(1 for c in clients if c["status"] == "cloning"),
+            "booting": sum(1 for c in clients if c["status"] == "booting"),
+            "leased": sum(1 for c in clients if c["status"] == "leased"),
+            "failed": sum(1 for c in clients if c["status"] == "failed"),
+        }
+
+        job["client_boot_cmd"] = (
+            f'locales=en_US.UTF-8 keyboard-layouts=us ocs_live_run="ocs-live-get-img {self.server_ip}"'
+        )
+        job["config_url"] = f"http://{self.server_ip}/ocs-client-run.conf"
+
+        return {
+            "brand": "SideKick",
+            "demo": self.demo,
+            "server_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "server_ip": self.server_ip,
+            "web_port": self.web_port,
+            "job": job,
+            "services": services,
+            "network": net_snapshot,
+            "system": sys_stats,
+            "summary": summary,
+            "clients": clients,
+        }
+
+    def get_logs(self, source: str, limit: int = 200) -> dict:
+        if source not in LOG_SOURCES:
+            source = "jobs"
+        label, path = LOG_SOURCES[source]
+        if self.demo:
+            with self.lock:
+                lines = list(self._demo_logs.get(source, []))[-limit:]
+            return {"source": source, "label": label, "path": f"(demo) {path}", "lines": lines}
+        return {"source": source, "label": label, "path": path, "lines": tail_lines(path, limit)}
+
+    def get_download_log_text(self, source: str) -> str:
+        if source == "all":
+            chunks = []
+            for key, (label, path) in LOG_SOURCES.items():
+                data = self.get_logs(key, limit=2000)
+                chunks.append(f"===== {label} ({path}) =====")
+                chunks.extend(data["lines"] or ["(empty)"])
+                chunks.append("")
+            return "\n".join(chunks)
+        data = self.get_logs(source, limit=5000)
+        return "\n".join(data["lines"]) + "\n"
+
+
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SideKick — Lite Server Monitor</title>
+<style>
+  :root {
+    --bg: #0b111b;
+    --surface: #121b2b;
+    --surface-2: #172338;
+    --border: #24334d;
+    --text: #e6edf7;
+    --muted: #8ea1bd;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    background: radial-gradient(circle at top right, #13223b 0%, var(--bg) 52%);
+    color: var(--text);
+    min-height: 100vh;
+    line-height: 1.45;
+  }
+  .container { max-width: 1360px; margin: 0 auto; padding: 18px 20px 36px; }
+
+  /* Header */
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; padding: 14px 18px; margin-bottom: 18px;
+    background: rgba(18, 27, 43, 0.9); border: 1px solid var(--border);
+    border-radius: 14px; backdrop-filter: blur(8px);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo-badge {
+    width: 40px; height: 40px; border-radius: 10px;
+    background: linear-gradient(135deg, #0284c7, #38bdf8);
+    display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #051322;
+    box-shadow: 0 6px 20px rgba(56, 189, 248, 0.25);
+  }
+  .brand h1 { font-size: 19px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand p { font-size: 12px; color: var(--muted); }
+  .header-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+  }
+  .pill.live { border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
+  .pill.demo { border-color: rgba(251, 191, 36, 0.45); color: var(--amber); }
+  .pill.proto { border-color: rgba(56, 189, 248, 0.45); color: var(--accent); text-transform: uppercase; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .btn {
+    cursor: pointer; font-family: inherit; font-size: 12px; font-weight: 600;
+    padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--text); transition: 0.15s ease;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.primary { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.5); color: var(--accent); }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px; margin-bottom: 18px;
+  }
+  @media (max-width: 1024px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 600px)  { .kpi-grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px;
+  }
+  .card-label {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.7px; color: var(--muted); margin-bottom: 8px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .kpi-val { font-size: 26px; font-weight: 750; letter-spacing: -0.4px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+  .bar-track {
+    height: 7px; border-radius: 999px; background: #0d1524;
+    border: 1px solid var(--border); overflow: hidden; margin-top: 10px;
+  }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #0284c7, #34d399); transition: width 0.35s ease; }
+  #netCanvas { width: 100%; height: 48px; display: block; margin-top: 8px; }
+
+  .svc-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .svc-tag {
+    font-size: 11px; font-family: var(--mono); padding: 3px 7px; border-radius: 6px;
+    border: 1px solid var(--border); background: #0e1624; color: var(--muted);
+  }
+  .svc-tag.on { border-color: rgba(52, 211, 153, 0.45); color: var(--green); background: rgba(52, 211, 153, 0.08); }
+
+  /* Main Split */
+  .main-grid {
+    display: grid; grid-template-columns: 2.15fr 1fr;
+    gap: 14px; margin-bottom: 18px;
+  }
+  @media (max-width: 980px) { .main-grid { grid-template-columns: 1fr; } }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .toolbar h2 { font-size: 15px; font-weight: 700; }
+  .input, .select {
+    background: #0d1524; border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
+  }
+  .input:focus, .select:focus { border-color: var(--accent); }
+
+  /* Table */
+  .table-wrap { overflow-x: auto; max-height: 390px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    position: sticky; top: 0; background: var(--surface-2); text-align: left;
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted);
+    padding: 9px 10px; border-bottom: 1px solid var(--border);
+  }
+  td { padding: 9px 10px; border-bottom: 1px solid rgba(36, 51, 77, 0.55); vertical-align: middle; }
+  tr:hover td { background: rgba(56, 189, 248, 0.04); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase;
+  }
+  .badge.completed { background: rgba(52, 211, 153, 0.14); color: var(--green); }
+  .badge.cloning   { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+  .badge.booting   { background: rgba(167, 139, 250, 0.16); color: var(--violet); }
+  .badge.leased    { background: rgba(251, 191, 36, 0.14); color: var(--amber); }
+  .badge.failed    { background: rgba(251, 113, 133, 0.16); color: var(--rose); }
+  .empty { text-align: center; color: var(--muted); padding: 28px 12px; font-size: 13px; }
+
+  /* Quick Join Panel */
+  .info-block { margin-bottom: 14px; }
+  .info-block label { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 5px; }
+  .code-box {
+    background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 10px; font-family: var(--mono); font-size: 12px; color: #bae6fd;
+    word-break: break-all; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+  }
+  .stat-row { display: flex; justify-content: space-between; font-size: 12px; padding: 6px 0; border-bottom: 1px dashed rgba(36,51,77,0.7); }
+  .stat-row span:first-child { color: var(--muted); }
+
+  /* Log Viewer */
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab {
+    cursor: pointer; padding: 5px 11px; border-radius: 8px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); background: #0e1624; color: var(--muted);
+  }
+  .tab.active { background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: var(--accent); }
+  .log-console {
+    margin-top: 10px; background: #080d16; border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; height: 240px; overflow-y: auto;
+    font-family: var(--mono); font-size: 12px; color: #cbd5e1; white-space: pre-wrap; word-break: break-word;
+  }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; padding: 10px 14px; border-radius: 10px;
+    background: #172554; border: 1px solid var(--accent); color: #e0f2fe; font-size: 12px; font-weight: 600;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <div class="logo-badge">SK</div>
+      <div>
+        <h1>SideKick Lite Server</h1>
+        <p id="subTitle">Real-time mass deployment &amp; network telemetry</p>
+      </div>
+    </div>
+    <div class="header-meta">
+      <span id="liveBadge" class="pill live"><span class="dot"></span><span id="liveText">LIVE</span></span>
+      <span id="protoBadge" class="pill proto">-</span>
+      <span class="pill mono" id="srvIpPill">IP: -</span>
+      <span class="pill mono" id="uptimePill">UP: -</span>
+      <button class="btn" id="pauseBtn" onclick="togglePause()">Pause</button>
+      <a class="btn primary" href="/api/logs/download?source=all" style="text-decoration:none">Download All Logs</a>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="card">
+      <div class="card-label"><span>Throughput (TX / RX)</span><span class="mono" id="ifaceTag">eth0</span></div>
+      <div class="kpi-val"><span id="txVal">0.0</span> <span style="font-size:14px;color:var(--muted)">Mbps</span></div>
+      <div class="kpi-sub" id="netSub">RX: 0.0 Mbps &middot; Sent: 0.00 GB</div>
+      <canvas id="netCanvas" width="320" height="48"></canvas>
+    </div>
+
+    <div class="card">
+      <div class="card-label"><span>Client Progress</span><span class="mono" id="pctTag">0%</span></div>
+      <div class="kpi-val"><span id="doneVal">0</span> <span style="font-size:15px;color:var(--muted)">/ <span id="totalVal">0</span> done</span></div>
+      <div class="kpi-sub" id="clientBreakdown">0 cloning &middot; 0 booting &middot; 0 leased</div>
+      <div class="bar-track"><div class="bar-fill" id="progressFill" style="width:0%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-label"><span>Active Image / Job</span><span class="mono" id="actionTag">-</span></div>
+      <div class="kpi-val" style="font-size:20px;word-break:break-word" id="imgVal">-</div>
+      <div class="kpi-sub" id="devSub">Target disk: -</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label"><span>Server Health &amp; Services</span><span class="mono" id="loadTag">load 0.00</span></div>
+      <div class="kpi-val" style="font-size:20px"><span id="memVal">0</span> <span style="font-size:13px;color:var(--muted)">MB RAM</span></div>
+      <div class="bar-track"><div class="bar-fill" id="memFill" style="width:0%"></div></div>
+      <div class="svc-grid" id="svcGrid"></div>
+    </div>
+  </section>
+
+  <section class="main-grid">
+    <div class="card">
+      <div class="toolbar">
+        <h2>Connected Clients</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="clientSearch" class="input" type="search" placeholder="Search IP / MAC / Host..." oninput="renderClients()">
+          <select id="statusFilter" class="select" onchange="renderClients()">
+            <option value="all">All statuses</option>
+            <option value="cloning">Cloning</option>
+            <option value="booting">Booting</option>
+            <option value="completed">Completed</option>
+            <option value="leased">Leased</option>
+            <option value="failed">Failed</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Host</th>
+              <th>IP Address</th>
+              <th>MAC Address</th>
+              <th>Status</th>
+              <th>Details / Stats</th>
+              <th>Last Seen</th>
+            </tr>
+          </thead>
+          <tbody id="clientsBody">
+            <tr><td colspan="6" class="empty">Waiting for clients to connect...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar"><h2>Client Join &amp; Job Info</h2></div>
+      <div class="info-block">
+        <label>Lite Client Server IP</label>
+        <div class="code-box"><span id="joinIp">-</span><button class="btn" onclick="copyText('joinIp')">Copy</button></div>
+      </div>
+      <div class="info-block">
+        <label>Unattended Client Boot Parameters</label>
+        <div class="code-box"><span id="bootParam">-</span><button class="btn" onclick="copyText('bootParam')">Copy</button></div>
+      </div>
+      <div class="info-block">
+        <label>Client Job Config URL</label>
+        <div class="code-box"><span id="confUrl">-</span><button class="btn" onclick="copyText('confUrl')">Copy</button></div>
+      </div>
+      <div class="info-block">
+        <label>ocs-sr Options</label>
+        <div class="code-box"><span id="ocsOpt">-</span></div>
+      </div>
+      <div class="stat-row"><span>Server Clock</span><span class="mono" id="srvClock">-</span></div>
+      <div class="stat-row"><span>CPU Cores</span><span class="mono" id="cpuVal">-</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="toolbar">
+      <div class="tabs" id="logTabs">
+        <button class="tab active" data-src="jobs" onclick="selectLog('jobs')">Client Jobs</button>
+        <button class="tab" data-src="feed" onclick="selectLog('feed')">Lite Server Feed</button>
+        <button class="tab" data-src="ezio" onclick="selectLog('ezio')">BitTorrent / Ezio</button>
+        <button class="tab" data-src="ocsmgrd" onclick="selectLog('ocsmgrd')">ocsmgrd</button>
+        <button class="tab" data-src="http" onclick="selectLog('http')">HTTP Access</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input id="logFilter" class="input" type="search" placeholder="Filter log lines..." oninput="renderLogLines()">
+        <a id="dlLogBtn" class="btn" href="/api/logs/download?source=jobs" style="text-decoration:none">Download Log</a>
+      </div>
+    </div>
+    <div class="mono" style="font-size:11px;color:var(--muted)" id="logPathLabel">-</div>
+    <div class="log-console" id="logConsole">Loading logs...</div>
+  </section>
+</div>
+<div class="toast" id="toast">Copied to clipboard</div>
+
+<script>
+let paused = false;
+let currentLog = 'jobs';
+let latestClients = [];
+let latestLogLines = [];
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBytes(b) {
+  if (!b || b <= 0) return '0.00 GB';
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  return (b / 1024).toFixed(0) + ' KB';
+}
+
+function fmtUptime(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return (h > 0 ? h + 'h ' : '') + String(m).padStart(2,'0') + 'm ' + String(s).padStart(2,'0') + 's';
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 1600);
+}
+
+function copyText(elId) {
+  const txt = document.getElementById(elId).textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => showToast('Copied!'));
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); document.body.removeChild(ta);
+    showToast('Copied!');
+  }
+}
+
+function togglePause() {
+  paused = !paused;
+  document.getElementById('pauseBtn').textContent = paused ? 'Resume' : 'Pause';
+  document.getElementById('liveText').textContent = paused ? 'PAUSED' : 'LIVE';
+}
+
+function drawSparkline(history) {
+  const canvas = document.getElementById('netCanvas');
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!history || history.length < 2) return;
+  const maxVal = Math.max(10, ...history.map(p => p.tx_mbps || 0));
+  ctx.beginPath();
+  history.forEach((p, idx) => {
+    const x = (idx / (history.length - 1)) * w;
+    const y = h - ((p.tx_mbps || 0) / maxVal) * (h - 6) - 3;
+    if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, 'rgba(56, 189, 248, 0.28)');
+  grad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fill();
+}
+
+function renderClients() {
+  const q = (document.getElementById('clientSearch').value || '').toLowerCase();
+  const st = document.getElementById('statusFilter').value;
+  const body = document.getElementById('clientsBody');
+  const rows = latestClients.filter(c => {
+    if (st !== 'all' && c.status !== st) return false;
+    if (!q) return true;
+    return (c.ip + ' ' + c.mac + ' ' + c.hostname + ' ' + c.stats).toLowerCase().includes(q);
+  });
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="6" class="empty">No matching clients yet.</td></tr>';
+    return;
+  }
+  body.innerHTML = rows.map(c => `
+    <tr>
+      <td><strong>${esc(c.hostname)}</strong></td>
+      <td class="mono">${esc(c.ip)}</td>
+      <td class="mono" style="color:var(--muted)">${esc(c.mac)}</td>
+      <td><span class="badge ${esc(c.status)}">${esc(c.status)}</span></td>
+      <td class="mono" style="color:#cbd5e1">${esc(c.stats)}</td>
+      <td class="mono" style="color:var(--muted)">${esc(c.last_seen)}</td>
+    </tr>
+  `).join('');
+}
+
+function renderLogLines() {
+  const q = (document.getElementById('logFilter').value || '').toLowerCase();
+  const box = document.getElementById('logConsole');
+  const atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 35;
+  const filtered = q ? latestLogLines.filter(l => l.toLowerCase().includes(q)) : latestLogLines;
+  box.textContent = filtered.length ? filtered.join('\n') : '(No log entries yet)';
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function selectLog(src) {
+  currentLog = src;
+  document.querySelectorAll('#logTabs .tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.src === src);
+  });
+  document.getElementById('dlLogBtn').href = '/api/logs/download?source=' + encodeURIComponent(src);
+  fetchLogs();
+}
+
+async function fetchStatus() {
+  if (paused) return;
+  try {
+    const res = await fetch('/api/status', { cache: 'no-store' });
+    const d = await res.json();
+
+    const badge = document.getElementById('liveBadge');
+    badge.className = 'pill ' + (d.demo ? 'demo' : 'live');
+    document.getElementById('liveText').textContent = d.demo ? 'DEMO MODE' : 'LIVE';
+    document.getElementById('protoBadge').textContent = d.job.protocol || 'standby';
+    document.getElementById('srvIpPill').textContent = 'IP: ' + d.server_ip;
+    document.getElementById('uptimePill').textContent = 'UP: ' + fmtUptime(d.system.uptime_sec);
+
+    document.getElementById('ifaceTag').textContent = d.network.iface;
+    document.getElementById('txVal').textContent = Number(d.network.tx_mbps || 0).toFixed(1);
+    document.getElementById('netSub').textContent =
+      `RX: ${Number(d.network.rx_mbps || 0).toFixed(1)} Mbps · Sent: ${fmtBytes(d.network.tx_total_bytes)}`;
+    drawSparkline(d.network.history);
+
+    const pct = d.summary.total > 0 ? Math.round((d.summary.completed / d.summary.total) * 100) : 0;
+    document.getElementById('pctTag').textContent = pct + '%';
+    document.getElementById('doneVal').textContent = d.summary.completed;
+    document.getElementById('totalVal').textContent = d.summary.total;
+    document.getElementById('clientBreakdown').textContent =
+      `${d.summary.cloning} cloning · ${d.summary.booting} booting · ${d.summary.leased} leased` +
+      (d.summary.failed ? ` · ${d.summary.failed} failed` : '');
+    document.getElementById('progressFill').style.width = pct + '%';
+
+    document.getElementById('actionTag').textContent = d.job.action;
+    document.getElementById('imgVal').textContent = d.job.image;
+    document.getElementById('devSub').textContent = 'Target disk: ' + d.job.target_dev;
+
+    document.getElementById('loadTag').textContent = 'load ' + d.system.load_1m;
+    document.getElementById('memVal').textContent = `${Math.round(d.system.mem_used_mb)} / ${Math.round(d.system.mem_total_mb)}`;
+    document.getElementById('memFill').style.width = Math.min(100, d.system.mem_pct || 0) + '%';
+    document.getElementById('svcGrid').innerHTML = Object.entries(d.services).map(
+      ([k, v]) => `<span class="svc-tag ${v ? 'on' : ''}">${esc(k)}: ${v ? 'ON' : 'off'}</span>`
+    ).join('');
+
+    document.getElementById('joinIp').textContent = d.server_ip;
+    document.getElementById('bootParam').textContent = d.job.client_boot_cmd;
+    document.getElementById('confUrl').textContent = d.job.config_url;
+    document.getElementById('ocsOpt').textContent = d.job.ocs_sr_opt || '(interactive mode)';
+    document.getElementById('srvClock').textContent = d.server_time;
+    document.getElementById('cpuVal').textContent = d.system.cpu_count;
+
+    latestClients = d.clients || [];
+    renderClients();
+  } catch (e) {
+    document.getElementById('liveText').textContent = 'OFFLINE';
+  }
+}
+
+async function fetchLogs() {
+  if (paused) return;
+  try {
+    const res = await fetch('/api/logs?source=' + encodeURIComponent(currentLog) + '&lines=250', { cache: 'no-store' });
+    const d = await res.json();
+    document.getElementById('logPathLabel').textContent = `${d.label} — ${d.path}`;
+    latestLogLines = d.lines || [];
+    renderLogLines();
+  } catch (e) {}
+}
+
+fetchStatus();
+fetchLogs();
+setInterval(fetchStatus, 1500);
+setInterval(fetchLogs, 3000);
+</script>
+</body>
+</html>
+"""
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def make_handler(collector: TelemetryCollector):
+    class SideKickHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            # Keep stdout/stderr quiet unless debugging
+            pass
+
+        def _send_bytes(self, status: int, content_type: str, body: bytes, extra_headers=None):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path in ("/", "/index.html"):
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
+                return
+
+            if path == "/api/status":
+                payload = json.dumps(collector.get_status()).encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", payload)
+                return
+
+            if path == "/api/logs":
+                source = qs.get("source", ["jobs"])[0]
+                try:
+                    lines = max(10, min(2000, int(qs.get("lines", ["200"])[0])))
+                except ValueError:
+                    lines = 200
+                payload = json.dumps(collector.get_logs(source, lines)).encode("utf-8")
+                self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", payload)
+                return
+
+            if path == "/api/logs/download":
+                source = qs.get("source", ["all"])[0]
+                if source != "all" and source not in LOG_SOURCES:
+                    source = "all"
+                text = collector.get_download_log_text(source).encode("utf-8")
+                fname = f"sidekick-{source}.log"
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    "text/plain; charset=utf-8",
+                    text,
+                    extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                )
+                return
+
+            self._send_bytes(
+                HTTPStatus.NOT_FOUND,
+                "application/json; charset=utf-8",
+                json.dumps({"error": "not found"}).encode("utf-8"),
+            )
+
+    return SideKickHandler
+
+
+def main():
+    parser = argparse.ArgumentParser(description="SideKick Lite Server Web Monitor")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
+    parser.add_argument("--iface", default="", help="Network interface to monitor (auto-detected if empty)")
+    parser.add_argument("--server-ip", default="", help="Server IP to display in client join instructions")
+    parser.add_argument("--mode", default="", help="Deployment mode hint (multicast, broadcast, bittorrent, interactive-client)")
+    parser.add_argument("--pidfile", default="", help="Write daemon PID to this path")
+    parser.add_argument("--demo", action="store_true", help="Run with simulated cloning session data for UI preview")
+    args = parser.parse_args()
+
+    iface = args.iface or detect_default_iface()
+    server_ip = args.server_ip or detect_primary_ip()
+
+    if args.pidfile:
+        try:
+            Path(args.pidfile).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.pidfile).write_text(f"{os.getpid()}\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    collector = TelemetryCollector(
+        iface=iface,
+        server_ip=server_ip,
+        web_port=args.port,
+        mode_hint=args.mode,
+        demo=args.demo,
+    )
+
+    server = ReusableThreadingHTTPServer((args.host, args.port), make_handler(collector))
+
+    def handle_shutdown(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, handle_shutdown)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, handle_shutdown)
+
+    mode_label = "DEMO MODE" if args.demo else "LIVE"
+    print(f"[sidekick-web] ({mode_label}) Listening on http://{args.host}:{args.port}/ (Server IP: {server_ip}, iface: {iface})", flush=True)
+
+    try:
+        server.serve_forever()
+    finally:
+        collector.stop()
+        server.server_close()
+        if args.pidfile:
+            try:
+                Path(args.pidfile).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
