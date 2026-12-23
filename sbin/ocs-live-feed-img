@@ -881,7 +881,6 @@ start_sidekick_web_service() {
   nohup sidekick-web \
     --host 0.0.0.0 \
     --port "$web_port" \
-    --iface "${eth_for_deploy_packet:-}" \
     --server-ip "${cast_srv_ip:-}" \
     --mode "${web_mode:-}" \
     --pidfile "$web_pidfile" \
@@ -2002,6 +2001,11 @@ fi
 
 mkdir -p $ocs_log_dir
 ocs_log_rotate $OCS_LOGFILE
+if [ "$verbose" != "on" ]; then
+  # Capture udp-sender progress for SideKick Web Monitor instead of discarding to /dev/null
+  udpcast_stderr="$ocs_log_dir/udp-sender.log"
+  : > "$udpcast_stderr"
+fi
 
 rc=""
 case "$mode" in 
