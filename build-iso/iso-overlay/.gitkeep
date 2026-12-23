@@ -1,0 +1,5 @@
+# Opsional: taruh file tambahan/timpaan untuk root ISO di sini.
+# Contoh:
+#   boot/grub/grub.cfg       -> menimpa menu boot UEFI
+#   syslinux/syslinux.cfg    -> menimpa menu boot BIOS
+#   pkg/custom-ocs           -> script custom-ocs bawaan ISO
