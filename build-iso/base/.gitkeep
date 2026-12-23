@@ -1,2 +1,2 @@
-# Taruh file ISO Clonezilla Live resmi di folder ini (contoh: clonezilla-live-3.x.x-amd64.iso).
-# File *.iso di folder ini otomatis diabaikan oleh .gitignore.
+# Place an official Clonezilla Live ISO in this directory (e.g. clonezilla-live-3.x.x-amd64.iso).
+# *.iso files in this directory are automatically ignored by .gitignore.

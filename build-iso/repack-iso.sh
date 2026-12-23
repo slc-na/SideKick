@@ -5,12 +5,13 @@
 set -euo pipefail
 
 BASE_ISO="${BASE_ISO:-}"
-OUT_ISO="${OUT_ISO:-/out/sidekick-clonezilla.iso}"
+OUT_ISO="${OUT_ISO:-/out/sidekick.iso}"
 SRC_DIR="${SRC_DIR:-/src}"
 OVERLAY_DIR="${OVERLAY_DIR:-/overlay}"
 COMPRESSION="${COMPRESSION:-xz}"
 EXPORT_SQUASHFS="${EXPORT_SQUASHFS:-no}"
-VOLID="${VOLID:-}"
+VOLID="${VOLID:-SideKick}"
+BRAND_NAME="${BRAND_NAME:-SideKick}"
 SKIP_SYNTAX_CHECK="${SKIP_SYNTAX_CHECK:-no}"
 
 log() {
@@ -211,6 +212,19 @@ chown -R 0:0 \
   "$SQROOT/etc/drbl" \
   "$SQROOT/etc/ocs" 2>/dev/null || true
 
+# Rebrand DRBL language & keyboard chooser TUI screens inside squashfs-root
+for drbl_ui in "$SQROOT/usr/sbin/drbl-langchooser" "$SQROOT/usr/sbin/drbl-kbdchooser"; do
+  if [ -f "$drbl_ui" ]; then
+    BRAND="$BRAND_NAME" perl -pi -e '
+      s|--backtitle\s+"[^"]*"|--backtitle "$ENV{BRAND}"|g;
+      s|NCHC Free Software Labs, Taiwan|$ENV{BRAND}|g;
+      s|Free Software Labs, NCHC, Taiwan|$ENV{BRAND}|g;
+      s|Clonezilla [Ll]ive|$ENV{BRAND}|g;
+      s|Clonezilla|$ENV{BRAND}|g;
+    ' "$drbl_ui"
+  fi
+done
+
 # 6. Repack filesystem.squashfs
 log "6/7 Repacking filesystem.squashfs (compression: $COMPRESSION)..."
 MKSQFS_ARGS=(-noappend)
@@ -242,6 +256,52 @@ UPDATED_FILES=("${SQUASH_ISO_PATH#/}:$WORKDIR/filesystem.squashfs.new")
 
 # Replace squashfs in ISO
 XORRISO_EXTRA+=(-rm "$SQUASH_ISO_PATH" -- -map "$WORKDIR/filesystem.squashfs.new" "$SQUASH_ISO_PATH")
+
+# Auto-rebrand base ISO bootloader configs (unless user overrides them in iso-overlay/)
+mkdir -p "$WORKDIR/bootcfg"
+for bootcfg in /boot/grub/grub.cfg /syslinux/syslinux.cfg /syslinux/isolinux.cfg /isolinux/isolinux.cfg; do
+  rel_boot="${bootcfg#/}"
+  # Skip if user supplied an explicit custom file in iso-overlay/
+  if [ -d "$OVERLAY_DIR" ] && [ -f "$OVERLAY_DIR/$rel_boot" ]; then
+    continue
+  fi
+  if xorriso -indev "$BASE_ISO" -ls "$bootcfg" >/dev/null 2>&1; then
+    mkdir -p "$WORKDIR/bootcfg/$(dirname "$rel_boot")"
+    xorriso -osirrox on -indev "$BASE_ISO" -extract "$bootcfg" "$WORKDIR/bootcfg/$rel_boot" >/dev/null 2>&1
+    case "$bootcfg" in
+      */grub.cfg)
+        BRAND="$BRAND_NAME" perl -pi -e '
+          if (/^(\s*(?:menuentry|submenu)\b[^"'\''\n]*(["'\'']))([^"'\'']+)(\2.*)$/) {
+            my ($pre, $q, $title, $post) = ($1, $2, $3, $4);
+            $title =~ s/Clonezilla [Ll]ive/$ENV{BRAND}/g;
+            $title =~ s/Clonezilla/$ENV{BRAND}/g;
+            $_ = $pre . $title . $post . "\n";
+          }
+        ' "$WORKDIR/bootcfg/$rel_boot"
+        ;;
+      *syslinux.cfg|*isolinux.cfg)
+        BRAND="$BRAND_NAME" perl -pi -e '
+          if (/^(\s*MENU TITLE\s+).*$/) {
+            $_ = $1 . $ENV{BRAND} . "\n";
+          } elsif (/^\s*(MENU LABEL|MENU BEGIN)\s+/) {
+            s/Clonezilla [Ll]ive/$ENV{BRAND}/g;
+            s/Clonezilla/$ENV{BRAND}/g;
+          } elsif (/^\s*say\s+/) {
+            s/Clonezilla, the OpenSource Clone System\./$ENV{BRAND} (based on Clonezilla)./g;
+            s/NCHC Free Software Labs, Taiwan\./$ENV{BRAND}/g;
+            s/clonezilla\.org[^\r\n]*/$ENV{BRAND}/g;
+          } elsif (/^\s*TEXT HELP\b/ .. /^\s*ENDTEXT\b/) {
+            s/Clonezilla [Ll]ive/$ENV{BRAND}/g;
+            s/Disclaimer:\s*Clonezilla/Disclaimer: $ENV{BRAND}/g;
+          }
+        ' "$WORKDIR/bootcfg/$rel_boot"
+        ;;
+    esac
+    log "Rebranded bootloader menu: $bootcfg -> $BRAND_NAME"
+    XORRISO_EXTRA+=(-rm "$bootcfg" -- -map "$WORKDIR/bootcfg/$rel_boot" "$bootcfg")
+    UPDATED_FILES+=("$rel_boot:$WORKDIR/bootcfg/$rel_boot")
+  fi
+done
 
 # Apply optional ISO root overlay files (e.g. boot/grub/grub.cfg, syslinux/syslinux.cfg)
 if [ -d "$OVERLAY_DIR" ]; then

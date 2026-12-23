@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Build a bootable Clonezilla Live (BIOS + UEFI) ISO with local repo modifications.
+    Build a bootable SideKick Live (Hybrid BIOS + UEFI) ISO with local repo modifications.
 
 .DESCRIPTION
-    Uses Docker or Podman to unpack an official Clonezilla Live ISO, install all scripts
-    and live-boot hooks from this repository into filesystem.squashfs, and rebuild a
-    hybrid bootable ISO ready for Rufus / USB / VM.
+    Uses Docker or Podman to unpack an official Clonezilla Live ISO, install all scripts,
+    live-boot hooks, and SideKick branding from this repository into filesystem.squashfs,
+    and rebuild a hybrid bootable ISO ready for Rufus / USB / VM.
 
 .EXAMPLE
     .\build-iso\build.ps1
@@ -22,7 +22,8 @@ param(
     [string]$Compression = "xz",
     [switch]$Fast,
     [switch]$ExportSquashfs,
-    [string]$VolumeLabel = "",
+    [string]$VolumeLabel = "SideKick",
+    [string]$BrandName = "SideKick",
     [ValidateSet("auto", "docker", "podman")]
     [string]$Engine = "auto",
     [switch]$SkipSyntaxCheck,
@@ -66,16 +67,16 @@ if ($Engine -eq "auto") {
         $SelectedEngine = "podman"
     } else {
         Write-Host ""
-        Write-Host "[ERROR] Docker maupun Podman belum berjalan!" -ForegroundColor Red
-        Write-Host "Silakan jalankan salah satu terlebih dahulu:" -ForegroundColor Yellow
-        Write-Host "  1) Buka aplikasi Docker Desktop dan tunggu sampai status 'Engine running'"
-        Write-Host "  2) ATAU jalankan di terminal:  podman machine start"
+        Write-Host "[ERROR] Neither Docker nor Podman is currently running!" -ForegroundColor Red
+        Write-Host "Please start one of them first:" -ForegroundColor Yellow
+        Write-Host "  1) Open Docker Desktop and wait until the engine is running"
+        Write-Host "  2) OR run in your terminal:  podman machine start"
         Write-Host ""
         exit 1
     }
 } else {
     if (-not (Test-EngineReady $Engine)) {
-        Write-Host "[ERROR] Container engine '$Engine' tidak tersedia atau belum berjalan." -ForegroundColor Red
+        Write-Host "[ERROR] Container engine '$Engine' is unavailable or not running." -ForegroundColor Red
         exit 1
     }
     $SelectedEngine = $Engine
@@ -88,16 +89,16 @@ if ([string]::IsNullOrWhiteSpace($BaseIso)) {
     $isoFiles = @(Get-ChildItem -Path $BaseDir -Filter "*.iso" -File -ErrorAction SilentlyContinue)
     if ($isoFiles.Count -eq 0) {
         Write-Host ""
-        Write-Host "[ERROR] Tidak ditemukan file ISO base di: $BaseDir" -ForegroundColor Red
-        Write-Host "Cara pakai:" -ForegroundColor Yellow
-        Write-Host "  1) Taruh 1 file ISO Clonezilla Live resmi ke folder: $BaseDir"
-        Write-Host "     lalu jalankan: .\build-iso\build.ps1"
-        Write-Host "  2) ATAU langsung sebutkan path ISO-nya:"
-        Write-Host '     .\build-iso\build.ps1 -BaseIso "D:\path\ke\clonezilla-live-xxx.iso"'
+        Write-Host "[ERROR] No base ISO found in: $BaseDir" -ForegroundColor Red
+        Write-Host "Usage:" -ForegroundColor Yellow
+        Write-Host "  1) Place 1 official Clonezilla Live ISO inside: $BaseDir"
+        Write-Host "     then run: .\build-iso\build.ps1"
+        Write-Host "  2) OR specify the ISO path directly:"
+        Write-Host '     .\build-iso\build.ps1 -BaseIso "D:\path\to\clonezilla-live-xxx.iso"'
         Write-Host ""
         exit 1
     } elseif ($isoFiles.Count -gt 1) {
-        Write-Host "[ERROR] Ada lebih dari 1 file .iso di $BaseDir. Pilih salah satu dengan -BaseIso:" -ForegroundColor Red
+        Write-Host "[ERROR] Multiple .iso files found in $BaseDir. Specify one with -BaseIso:" -ForegroundColor Red
         foreach ($f in $isoFiles) {
             Write-Host "  - $($f.FullName)"
         }
@@ -107,7 +108,7 @@ if ([string]::IsNullOrWhiteSpace($BaseIso)) {
 }
 
 if (-not (Test-Path $BaseIso -PathType Leaf)) {
-    Write-Host "[ERROR] File BaseIso tidak ditemukan: $BaseIso" -ForegroundColor Red
+    Write-Host "[ERROR] BaseIso file not found: $BaseIso" -ForegroundColor Red
     exit 1
 }
 
@@ -118,7 +119,7 @@ $BaseIsoName     = Split-Path -Leaf $BaseIsoResolved
 # 3. Resolve output ISO path
 if ([string]::IsNullOrWhiteSpace($OutIso)) {
     $stamp   = Get-Date -Format "yyyyMMdd-HHmm"
-    $OutIso  = Join-Path $OutDir "sidekick-clonezilla-$stamp.iso"
+    $OutIso  = Join-Path $OutDir "sidekick-$stamp.iso"
 }
 
 $OutIsoDir  = Split-Path -Parent $OutIso
@@ -136,7 +137,7 @@ Write-Host "[build.ps1] Output ISO       : $(Join-Path $OutIsoDirResolved $OutIs
 Write-Host "[build.ps1] Compression      : $Compression" -ForegroundColor Cyan
 
 # 4. Build (or reuse cached) builder image
-Write-Host "[build.ps1] Memastikan builder image '$ImageName' siap..." -ForegroundColor Green
+Write-Host "[build.ps1] Ensuring builder image '$ImageName' is ready..." -ForegroundColor Green
 $buildArgs = @("build", "-t", $ImageName)
 if ($NoCache) {
     $buildArgs += "--no-cache"
@@ -145,7 +146,7 @@ $buildArgs += $BuildIsoDir
 
 & $SelectedEngine @buildArgs
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] Gagal membuat builder image." -ForegroundColor Red
+    Write-Host "[ERROR] Failed to build container image '$ImageName'." -ForegroundColor Red
     exit $LASTEXITCODE
 }
 
@@ -164,19 +165,20 @@ $runArgs = @(
     "-e", "COMPRESSION=$Compression",
     "-e", "EXPORT_SQUASHFS=$exportSqfsStr",
     "-e", "VOLID=$VolumeLabel",
+    "-e", "BRAND_NAME=$BrandName",
     "-e", "SKIP_SYNTAX_CHECK=$skipSyntaxStr",
     $ImageName
 )
 
-Write-Host "[build.ps1] Menjalankan proses build ISO..." -ForegroundColor Green
+Write-Host "[build.ps1] Running ISO build..." -ForegroundColor Green
 & $SelectedEngine @runArgs
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] Proses build ISO gagal (exit code $LASTEXITCODE)." -ForegroundColor Red
+    Write-Host "[ERROR] ISO build failed (exit code $LASTEXITCODE)." -ForegroundColor Red
     exit $LASTEXITCODE
 }
 
 Write-Host ""
-Write-Host "[DONE] ISO siap di-Rufus atau diuji di VM:" -ForegroundColor Green
+Write-Host "[DONE] ISO is ready for Rufus or VM testing:" -ForegroundColor Green
 Write-Host "       $(Join-Path $OutIsoDirResolved $OutIsoName)" -ForegroundColor White
 if ($ExportSquashfs) {
     Write-Host "       $(Join-Path $OutIsoDirResolved 'filesystem.squashfs')" -ForegroundColor White

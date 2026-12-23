@@ -1,11 +1,12 @@
 #!/bin/bash
-# Wrapper to build SideKick Clonezilla Live ISO from Git Bash, WSL, or Linux.
+# Wrapper to build SideKick Live ISO from Git Bash, WSL, or Linux.
 # Usage:
 #   ./build-iso/build.sh [BASE_ISO] [OUT_ISO]
 # Env vars:
 #   COMPRESSION=xz|zstd|gzip   (default: xz; use zstd for fast dev builds)
 #   EXPORT_SQUASHFS=yes|no     (default: no)
-#   VOLID="SIDEKICK"           (optional ISO volume label)
+#   VOLID="SideKick"           (optional ISO volume label)
+#   BRAND_NAME="SideKick"      (optional UI/boot menu brand name)
 #   ENGINE=auto|docker|podman  (default: auto)
 
 set -euo pipefail
@@ -19,7 +20,8 @@ IMAGE_NAME="sidekick-iso-builder:latest"
 
 COMPRESSION="${COMPRESSION:-xz}"
 EXPORT_SQUASHFS="${EXPORT_SQUASHFS:-no}"
-VOLID="${VOLID:-}"
+VOLID="${VOLID:-SideKick}"
+BRAND_NAME="${BRAND_NAME:-SideKick}"
 ENGINE="${ENGINE:-auto}"
 SKIP_SYNTAX_CHECK="${SKIP_SYNTAX_CHECK:-no}"
 
@@ -36,8 +38,8 @@ if [ "$ENGINE" = "auto" ]; then
   elif check_engine podman; then
     ENGINE="podman"
   else
-    echo "[ERROR] Docker maupun Podman belum berjalan!" >&2
-    echo "Nyalakan Docker Desktop atau jalankan 'podman machine start' terlebih dahulu." >&2
+    echo "[ERROR] Neither Docker nor Podman is currently running!" >&2
+    echo "Start Docker Desktop or run 'podman machine start' first." >&2
     exit 1
   fi
 fi
@@ -48,20 +50,20 @@ if [ -z "$BASE_ISO" ]; then
   isos=("$BASE_DIR"/*.iso)
   shopt -u nullglob
   if [ "${#isos[@]}" -eq 0 ]; then
-    echo "[ERROR] Tidak ada file .iso di $BASE_DIR" >&2
-    echo "Taruh 1 ISO Clonezilla Live resmi di $BASE_DIR atau jalankan:" >&2
-    echo "  ./build-iso/build.sh /path/ke/clonezilla-live-xxx.iso" >&2
+    echo "[ERROR] No .iso file found in $BASE_DIR" >&2
+    echo "Place 1 official Clonezilla Live ISO in $BASE_DIR or run:" >&2
+    echo "  ./build-iso/build.sh /path/to/clonezilla-live-xxx.iso" >&2
     exit 1
   elif [ "${#isos[@]}" -gt 1 ]; then
-    echo "[ERROR] Ada lebih dari 1 file .iso di $BASE_DIR. Tentukan path ISO di argumen pertama." >&2
+    echo "[ERROR] Multiple .iso files found in $BASE_DIR. Pass the ISO path as the first argument." >&2
     exit 1
   fi
   BASE_ISO="${isos[0]}"
 fi
 
-[ -f "$BASE_ISO" ] || { echo "[ERROR] File tidak ditemukan: $BASE_ISO" >&2; exit 1; }
+[ -f "$BASE_ISO" ] || { echo "[ERROR] File not found: $BASE_ISO" >&2; exit 1; }
 
-OUT_ISO="${2:-$OUT_DIR/sidekick-clonezilla-$(date +%Y%m%d-%H%M).iso}"
+OUT_ISO="${2:-$OUT_DIR/sidekick-$(date +%Y%m%d-%H%M).iso}"
 BASE_ISO_DIR="$(cd "$(dirname "$BASE_ISO")" && pwd)"
 BASE_ISO_NAME="$(basename "$BASE_ISO")"
 OUT_ISO_DIR="$(mkdir -p "$(dirname "$OUT_ISO")" && cd "$(dirname "$OUT_ISO")" && pwd)"
@@ -96,5 +98,6 @@ echo "[build.sh] Compression : $COMPRESSION"
   -e "COMPRESSION=$COMPRESSION" \
   -e "EXPORT_SQUASHFS=$EXPORT_SQUASHFS" \
   -e "VOLID=$VOLID" \
+  -e "BRAND_NAME=$BRAND_NAME" \
   -e "SKIP_SYNTAX_CHECK=$SKIP_SYNTAX_CHECK" \
   "$IMAGE_NAME"
