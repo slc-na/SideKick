@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""
-SideKick Lite Server Web Monitor
-Simple, zero-dependency Python 3 stdlib HTTP monitor for SideKick Lite Server.
-Reads existing Clonezilla/SideKick logs, DHCP leases, RAM usage, and system uptime.
-"""
+# License: GPL 
+# Author: SK19-2 (Haku)
+# Description: Simple web monitor for SideKick Lite Server, showing connected clients, logs, and system info.
 
 import argparse
 import datetime
@@ -20,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 
+# List Log telemetry sources and their file paths
 LOG_FILES = {
     "jobs": ("Client Jobs", "/var/log/clonezilla/clonezilla-jobs.log"),
     "udp": ("UDP Sender", "/var/log/clonezilla/udp-sender.log"),
@@ -28,6 +27,7 @@ LOG_FILES = {
     "http": ("HTTP Access", "/var/log/lighttpd/access.log"),
 }
 
+# Possible locations of dnsmasq lease files (https://en.wikipedia.org/wiki/Dnsmasq)
 LEASE_PATHS = (
     "/var/lib/misc/dnsmasq.leases",
     "/var/lib/dnsmasq/dnsmasq.leases",
@@ -54,12 +54,15 @@ def read_tail(path: str, max_bytes: int = 131_072) -> str:
 def detect_ip() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            #Use a dummy connection to determine the local IP address for context check RFC 5737
             s.connect(("192.0.2.1", 80))
+            #return real ip
             return s.getsockname()[0]
     except OSError:
         return "127.0.0.1"
 
 
+#telemetry: get system info (RAM usage, uptime)
 def get_system_info() -> dict:
     mem_total_kb = 0
     mem_avail_kb = 0
@@ -141,7 +144,7 @@ def get_clients() -> list:
                     c["time"] = datetime.datetime.fromtimestamp(int(ts)).strftime("%H:%M:%S")
         break
 
-    # 2. HTTP requests from lighttpd access log
+    # 2. HTTP requests from lighttpd access log || http_re regex: IP, timestamp, request path
     http_re = re.compile(r'^(\d+\.\d+\.\d+\.\d+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"[A-Z]+\s+([^"\s]+)')
     for line in read_tail(LOG_FILES["http"][1]).splitlines():
         m = http_re.match(line)
@@ -178,7 +181,7 @@ def get_clients() -> list:
         r.pop("_rank", None)
     return rows
 
-
+######## TEMPLATE HTML FOR WEB UI ########
 HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -486,8 +489,11 @@ setInterval(loadLogs, 3000);
 </body>
 </html>
 """
+#### END TEMPLATE HTML ####
 
 
+#Thread simple reusable HTTP server to serve the web monitor
+#Routing and stuff is handled by the make_handler() function
 class ReusableServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
