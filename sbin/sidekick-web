@@ -3,27 +3,11 @@
 # License: GPL
 # Description:
 #   2026/12/23 the first version, simple web server to monitorin progress of clients, and show the log files.
-
-# Reference: 
-#  perldoc IO::Select
-#  perldoc IO::Socket:INET
-#
-#  2005/1/20
-#  Steven Shiau modified the following to meet 
-#  DRBL for RedHat/Fedora/Mandrake
-#  tftpboot => '/tftpboot/nbi_img',
-
-#  2005/3/30
-#  use udp-cast, so we won't deal with client_to_wait or time_to_wait, let udp-cast takes are of that!
-#  2013/09/21
-#  Adding help messages.
+# AI: AGY - Gemini Neon
 """
 SideKick Lite Server Web Monitor
 Zero-dependency Python 3 stdlib web dashboard for monitoring SideKick Lite Server
 mass deployments (Multicast, Broadcast, BitTorrent/Ezio, and Interactive Netboot).
-
-Works offline in closed LAN environments (all CSS, SVG, and JS are self-contained).
-Run with --demo on Windows/macOS/Linux to preview the live dashboard UI.
 """
 
 import argparse
@@ -640,305 +624,318 @@ class TelemetryCollector:
         return "\n".join(data["lines"]) + "\n"
 
 
+########################## STATIC HTML TEMPLATE ##################################
+
+
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SideKick — Lite Server Monitor</title>
+<title>SideKick — Lite Server</title>
 <style>
   :root {
-    --bg: #0b111b;
-    --surface: #121b2b;
-    --surface-2: #172338;
-    --border: #24334d;
-    --text: #e6edf7;
-    --muted: #8ea1bd;
-    --accent: #38bdf8;
-    --green: #34d399;
-    --amber: #fbbf24;
-    --rose: #fb7185;
-    --violet: #a78bfa;
+    --bg: #f0f3f7;
+    --surface: #ffffff;
+    --surface-head: #f7f9fc;
+    --nav-bg: #1e3a5f;
+    --nav-dark: #152a45;
+    --fog-orange: #f58220;
+    --fog-orange-soft: #fff4eb;
+    --border: #d7dee8;
+    --text: #223042;
+    --muted: #64748b;
+    --blue: #2563eb;
+    --green: #16a34a;
+    --amber: #d97706;
+    --purple: #7c3aed;
+    --red: #dc2626;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: var(--sans);
-    background: radial-gradient(circle at top right, #13223b 0%, var(--bg) 52%);
+    background: var(--bg);
     color: var(--text);
     min-height: 100vh;
     line-height: 1.45;
   }
-  .container { max-width: 1360px; margin: 0 auto; padding: 18px 20px 36px; }
 
-  /* Header */
-  header {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 14px; padding: 14px 18px; margin-bottom: 18px;
-    background: rgba(18, 27, 43, 0.9); border: 1px solid var(--border);
-    border-radius: 14px; backdrop-filter: blur(8px);
+  /* FOG-style Top Bar */
+  .topbar {
+    background: var(--nav-bg);
+    color: #ffffff;
+    border-bottom: 4px solid var(--fog-orange);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo-badge {
-    width: 40px; height: 40px; border-radius: 10px;
-    background: linear-gradient(135deg, #0284c7, #38bdf8);
-    display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #051322;
-    box-shadow: 0 6px 20px rgba(56, 189, 248, 0.25);
+  .topbar-inner {
+    max-width: 1280px; margin: 0 auto; padding: 12px 20px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
   }
-  .brand h1 { font-size: 19px; font-weight: 700; letter-spacing: 0.2px; }
-  .brand p { font-size: 12px; color: var(--muted); }
-  .header-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .pill {
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-mark {
+    width: 34px; height: 34px; border-radius: 6px;
+    background: var(--fog-orange); color: #ffffff;
+    display: grid; place-items: center; font-weight: 800; font-size: 16px;
+    letter-spacing: -0.5px;
+  }
+  .brand-title { font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand-sub { font-size: 12px; color: #b9cbe0; }
+
+  .top-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .nav-pill {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+    padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: 600;
+    background: var(--nav-dark); color: #e2ecf8; border: 1px solid rgba(255,255,255,0.14);
   }
-  .pill.live { border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
-  .pill.demo { border-color: rgba(251, 191, 36, 0.45); color: var(--amber); }
-  .pill.proto { border-color: rgba(56, 189, 248, 0.45); color: var(--accent); text-transform: uppercase; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; animation: pulse 1.6s infinite; }
+  .nav-pill.live { color: #86efac; border-color: rgba(134, 239, 172, 0.35); }
+  .nav-pill.demo { color: #fde68a; border-color: rgba(253, 230, 138, 0.4); }
+  .nav-pill.proto { background: var(--fog-orange); color: #ffffff; border-color: var(--fog-orange); text-transform: uppercase; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: pulse 1.6s infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
-  .btn {
-    cursor: pointer; font-family: inherit; font-size: 12px; font-weight: 600;
-    padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--surface-2); color: var(--text); transition: 0.15s ease;
+  .nav-btn {
+    text-decoration: none; font-size: 12px; font-weight: 600;
+    padding: 5px 11px; border-radius: 4px;
+    background: rgba(255, 255, 255, 0.12); color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.24); transition: background 0.15s ease;
   }
-  .btn:hover { border-color: var(--accent); color: var(--accent); }
-  .btn.primary { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.5); color: var(--accent); }
+  .nav-btn:hover { background: var(--fog-orange); border-color: var(--fog-orange); }
 
-  /* KPI Grid */
+  /* Layout */
+  .container { max-width: 1280px; margin: 0 auto; padding: 18px 20px 32px; }
+
+  /* Summary Cards */
   .kpi-grid {
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 14px; margin-bottom: 18px;
+    gap: 14px; margin-bottom: 16px;
   }
   @media (max-width: 1024px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 600px)  { .kpi-grid { grid-template-columns: 1fr; } }
-  .card {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 14px; padding: 16px;
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    overflow: hidden;
   }
-  .card-label {
-    font-size: 11px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.7px; color: var(--muted); margin-bottom: 8px;
-    display: flex; justify-content: space-between; align-items: center;
+  .panel-head {
+    background: var(--surface-head);
+    border-bottom: 1px solid var(--border);
+    padding: 9px 14px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
   }
-  .kpi-val { font-size: 26px; font-weight: 750; letter-spacing: -0.4px; }
+  .panel-title {
+    font-size: 12px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.5px; color: var(--nav-bg);
+  }
+  .panel-body { padding: 14px; }
+
+  .kpi-val { font-size: 24px; font-weight: 750; color: var(--nav-bg); }
+  .kpi-unit { font-size: 13px; font-weight: 600; color: var(--muted); }
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+
   .bar-track {
-    height: 7px; border-radius: 999px; background: #0d1524;
-    border: 1px solid var(--border); overflow: hidden; margin-top: 10px;
+    height: 8px; border-radius: 4px; background: #e6ecf3;
+    overflow: hidden; margin-top: 10px;
   }
-  .bar-fill { height: 100%; background: linear-gradient(90deg, #0284c7, #34d399); transition: width 0.35s ease; }
-  #netCanvas { width: 100%; height: 48px; display: block; margin-top: 8px; }
+  .bar-fill { height: 100%; background: var(--fog-orange); transition: width 0.35s ease; }
+  .bar-fill.green { background: var(--green); }
+  #netCanvas { width: 100%; height: 42px; display: block; margin-top: 8px; }
 
-  .svc-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .svc-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
   .svc-tag {
-    font-size: 11px; font-family: var(--mono); padding: 3px 7px; border-radius: 6px;
-    border: 1px solid var(--border); background: #0e1624; color: var(--muted);
+    font-size: 11px; font-family: var(--mono); padding: 2px 6px; border-radius: 3px;
+    border: 1px solid var(--border); background: #f8fafc; color: var(--muted);
   }
-  .svc-tag.on { border-color: rgba(52, 211, 153, 0.45); color: var(--green); background: rgba(52, 211, 153, 0.08); }
+  .svc-tag.on {
+    border-color: #bbf7d0; background: #f0fdf4; color: var(--green); font-weight: 600;
+  }
 
-  /* Main Split */
-  .main-grid {
-    display: grid; grid-template-columns: 2.15fr 1fr;
-    gap: 14px; margin-bottom: 18px;
-  }
-  @media (max-width: 980px) { .main-grid { grid-template-columns: 1fr; } }
-
-  .toolbar {
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
-    margin-bottom: 12px;
-  }
-  .toolbar h2 { font-size: 15px; font-weight: 700; }
+  /* Controls */
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .input, .select {
-    background: #0d1524; border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
+    background: #ffffff; border: 1px solid var(--border); color: var(--text);
+    border-radius: 4px; padding: 5px 9px; font-size: 12px; outline: none;
   }
-  .input:focus, .select:focus { border-color: var(--accent); }
+  .input:focus, .select:focus { border-color: var(--fog-orange); }
+  .btn {
+    cursor: pointer; text-decoration: none; font-family: inherit;
+    font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 4px;
+    border: 1px solid var(--border); background: #ffffff; color: var(--nav-bg);
+  }
+  .btn:hover { border-color: var(--fog-orange); color: var(--fog-orange); }
 
-  /* Table */
-  .table-wrap { overflow-x: auto; max-height: 390px; overflow-y: auto; }
+  /* Clients Table */
+  .section { margin-bottom: 16px; }
+  .table-wrap { overflow-x: auto; max-height: 400px; overflow-y: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th {
-    position: sticky; top: 0; background: var(--surface-2); text-align: left;
-    font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted);
-    padding: 9px 10px; border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; background: #eef2f7; text-align: left;
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.4px; color: var(--nav-bg);
+    padding: 9px 12px; border-bottom: 1px solid var(--border);
   }
-  td { padding: 9px 10px; border-bottom: 1px solid rgba(36, 51, 77, 0.55); vertical-align: middle; }
-  tr:hover td { background: rgba(56, 189, 248, 0.04); }
+  td { padding: 9px 12px; border-bottom: 1px solid #e9eef5; vertical-align: middle; }
+  tbody tr:nth-child(even) td { background: #fbfcfe; }
+  tbody tr:hover td { background: var(--fog-orange-soft); }
   .mono { font-family: var(--mono); font-size: 12px; }
+
   .badge {
-    display: inline-flex; align-items: center; gap: 5px;
-    padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase;
+    display: inline-block; padding: 2px 8px; border-radius: 3px;
+    font-size: 11px; font-weight: 700; text-transform: uppercase; border: 1px solid transparent;
   }
-  .badge.completed { background: rgba(52, 211, 153, 0.14); color: var(--green); }
-  .badge.cloning   { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
-  .badge.booting   { background: rgba(167, 139, 250, 0.16); color: var(--violet); }
-  .badge.leased    { background: rgba(251, 191, 36, 0.14); color: var(--amber); }
-  .badge.failed    { background: rgba(251, 113, 133, 0.16); color: var(--rose); }
+  .badge.completed { background: #dcfce7; color: #15803d; border-color: #bbf7d0; }
+  .badge.cloning   { background: #fff4eb; color: #c25906; border-color: #fed7aa; }
+  .badge.booting   { background: #f3e8ff; color: #6d28d9; border-color: #ddd6fe; }
+  .badge.leased    { background: #e0f2fe; color: #0369a1; border-color: #bae6fd; }
+  .badge.failed    { background: #fee2e2; color: #b91c1c; border-color: #fecaca; }
   .empty { text-align: center; color: var(--muted); padding: 28px 12px; font-size: 13px; }
 
-  /* Quick Join Panel */
-  .info-block { margin-bottom: 14px; }
-  .info-block label { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 5px; }
-  .code-box {
-    background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
-    padding: 9px 10px; font-family: var(--mono); font-size: 12px; color: #bae6fd;
-    word-break: break-all; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
-  }
-  .stat-row { display: flex; justify-content: space-between; font-size: 12px; padding: 6px 0; border-bottom: 1px dashed rgba(36,51,77,0.7); }
-  .stat-row span:first-child { color: var(--muted); }
-
-  /* Log Viewer */
+  /* Logs */
   .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
   .tab {
-    cursor: pointer; padding: 5px 11px; border-radius: 8px; font-size: 12px; font-weight: 600;
-    border: 1px solid var(--border); background: #0e1624; color: var(--muted);
+    cursor: pointer; padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); background: #ffffff; color: var(--muted);
   }
-  .tab.active { background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: var(--accent); }
+  .tab.active {
+    background: var(--nav-bg); border-color: var(--nav-bg); color: #ffffff;
+  }
+  .log-path { font-size: 11px; color: var(--muted); margin-bottom: 8px; font-family: var(--mono); }
   .log-console {
-    margin-top: 10px; background: #080d16; border: 1px solid var(--border);
-    border-radius: 10px; padding: 12px; height: 240px; overflow-y: auto;
-    font-family: var(--mono); font-size: 12px; color: #cbd5e1; white-space: pre-wrap; word-break: break-word;
+    background: #1b2430; color: #e2e8f0; border: 1px solid var(--border);
+    border-radius: 4px; padding: 11px 12px; height: 220px; overflow-y: auto;
+    font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word;
   }
-  .toast {
-    position: fixed; right: 20px; bottom: 20px; padding: 10px 14px; border-radius: 10px;
-    background: #172554; border: 1px solid var(--accent); color: #e0f2fe; font-size: 12px; font-weight: 600;
-    opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
-  }
-  .toast.show { opacity: 1; }
 </style>
 </head>
 <body>
-<div class="container">
-  <header>
+<header class="topbar">
+  <div class="topbar-inner">
     <div class="brand">
-      <div class="logo-badge">SK</div>
+      <div class="brand-mark">SK</div>
       <div>
-        <h1>SideKick Lite Server</h1>
-        <p id="subTitle">Real-time mass deployment &amp; network telemetry</p>
+        <div class="brand-title">SideKick</div>
+        <div class="brand-sub">Lite Server Deployment Monitor</div>
       </div>
     </div>
-    <div class="header-meta">
-      <span id="liveBadge" class="pill live"><span class="dot"></span><span id="liveText">LIVE</span></span>
-      <span id="protoBadge" class="pill proto">-</span>
-      <span class="pill mono" id="srvIpPill">IP: -</span>
-      <span class="pill mono" id="uptimePill">UP: -</span>
-      <button class="btn" id="pauseBtn" onclick="togglePause()">Pause</button>
-      <a class="btn primary" href="/api/logs/download?source=all" style="text-decoration:none">Download All Logs</a>
+    <div class="top-meta">
+      <span id="liveBadge" class="nav-pill live"><span class="dot"></span><span id="liveText">LIVE</span></span>
+      <span id="protoBadge" class="nav-pill proto">-</span>
+      <span class="nav-pill mono" id="srvIpPill">IP: -</span>
+      <span class="nav-pill mono" id="uptimePill">UP: -</span>
+      <a class="nav-btn" href="/api/logs/download?source=all">Download Logs</a>
     </div>
-  </header>
+  </div>
+</header>
 
+<main class="container">
   <section class="kpi-grid">
-    <div class="card">
-      <div class="card-label"><span>Throughput (TX / RX)</span><span class="mono" id="ifaceTag">eth0</span></div>
-      <div class="kpi-val"><span id="txVal">0.0</span> <span style="font-size:14px;color:var(--muted)">Mbps</span></div>
-      <div class="kpi-sub" id="netSub">RX: 0.0 Mbps &middot; Sent: 0.00 GB</div>
-      <canvas id="netCanvas" width="320" height="48"></canvas>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Active Image</span>
+        <span class="mono" style="font-size:11px;color:var(--muted)" id="actionTag">-</span>
+      </div>
+      <div class="panel-body">
+        <div class="kpi-val" style="font-size:19px;word-break:break-word" id="imgVal">-</div>
+        <div class="kpi-sub" id="devSub">Target: -</div>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="card-label"><span>Client Progress</span><span class="mono" id="pctTag">0%</span></div>
-      <div class="kpi-val"><span id="doneVal">0</span> <span style="font-size:15px;color:var(--muted)">/ <span id="totalVal">0</span> done</span></div>
-      <div class="kpi-sub" id="clientBreakdown">0 cloning &middot; 0 booting &middot; 0 leased</div>
-      <div class="bar-track"><div class="bar-fill" id="progressFill" style="width:0%"></div></div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Clients</span>
+        <span class="mono" style="font-size:11px;color:var(--fog-orange);font-weight:700" id="pctTag">0%</span>
+      </div>
+      <div class="panel-body">
+        <div class="kpi-val"><span id="doneVal">0</span> <span class="kpi-unit">/ <span id="totalVal">0</span> done</span></div>
+        <div class="kpi-sub" id="clientBreakdown">0 cloning &middot; 0 booting &middot; 0 leased</div>
+        <div class="bar-track"><div class="bar-fill green" id="progressFill" style="width:0%"></div></div>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="card-label"><span>Active Image / Job</span><span class="mono" id="actionTag">-</span></div>
-      <div class="kpi-val" style="font-size:20px;word-break:break-word" id="imgVal">-</div>
-      <div class="kpi-sub" id="devSub">Target disk: -</div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Bandwidth (TX)</span>
+        <span class="mono" style="font-size:11px;color:var(--muted)" id="ifaceTag">eth0</span>
+      </div>
+      <div class="panel-body">
+        <div class="kpi-val"><span id="txVal">0.0</span> <span class="kpi-unit">Mbps</span></div>
+        <div class="kpi-sub" id="netSub">RX: 0.0 Mbps &middot; Sent: 0.00 GB</div>
+        <canvas id="netCanvas" width="320" height="42"></canvas>
+      </div>
     </div>
 
-    <div class="card">
-      <div class="card-label"><span>Server Health &amp; Services</span><span class="mono" id="loadTag">load 0.00</span></div>
-      <div class="kpi-val" style="font-size:20px"><span id="memVal">0</span> <span style="font-size:13px;color:var(--muted)">MB RAM</span></div>
-      <div class="bar-track"><div class="bar-fill" id="memFill" style="width:0%"></div></div>
-      <div class="svc-grid" id="svcGrid"></div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Server Status</span>
+        <span class="mono" style="font-size:11px;color:var(--muted)" id="loadTag">load 0.00</span>
+      </div>
+      <div class="panel-body">
+        <div class="kpi-val" style="font-size:19px"><span id="memVal">0</span> <span class="kpi-unit">MB RAM</span></div>
+        <div class="bar-track"><div class="bar-fill" id="memFill" style="width:0%"></div></div>
+        <div class="svc-list" id="svcGrid"></div>
+      </div>
     </div>
   </section>
 
-  <section class="main-grid">
-    <div class="card">
-      <div class="toolbar">
-        <h2>Connected Clients</h2>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input id="clientSearch" class="input" type="search" placeholder="Search IP / MAC / Host..." oninput="renderClients()">
-          <select id="statusFilter" class="select" onchange="renderClients()">
-            <option value="all">All statuses</option>
-            <option value="cloning">Cloning</option>
-            <option value="booting">Booting</option>
-            <option value="completed">Completed</option>
-            <option value="leased">Leased</option>
-            <option value="failed">Failed</option>
-          </select>
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Host</th>
-              <th>IP Address</th>
-              <th>MAC Address</th>
-              <th>Status</th>
-              <th>Details / Stats</th>
-              <th>Last Seen</th>
-            </tr>
-          </thead>
-          <tbody id="clientsBody">
-            <tr><td colspan="6" class="empty">Waiting for clients to connect...</td></tr>
-          </tbody>
-        </table>
+  <section class="panel section">
+    <div class="panel-head">
+      <span class="panel-title">Active Clients</span>
+      <div class="controls">
+        <input id="clientSearch" class="input" type="search" placeholder="Search host, IP, MAC..." oninput="renderClients()">
+        <select id="statusFilter" class="select" onchange="renderClients()">
+          <option value="all">All Status</option>
+          <option value="cloning">Cloning</option>
+          <option value="booting">Booting</option>
+          <option value="completed">Completed</option>
+          <option value="leased">Leased</option>
+          <option value="failed">Failed</option>
+        </select>
       </div>
     </div>
-
-    <div class="card">
-      <div class="toolbar"><h2>Client Join &amp; Job Info</h2></div>
-      <div class="info-block">
-        <label>Lite Client Server IP</label>
-        <div class="code-box"><span id="joinIp">-</span><button class="btn" onclick="copyText('joinIp')">Copy</button></div>
-      </div>
-      <div class="info-block">
-        <label>Unattended Client Boot Parameters</label>
-        <div class="code-box"><span id="bootParam">-</span><button class="btn" onclick="copyText('bootParam')">Copy</button></div>
-      </div>
-      <div class="info-block">
-        <label>Client Job Config URL</label>
-        <div class="code-box"><span id="confUrl">-</span><button class="btn" onclick="copyText('confUrl')">Copy</button></div>
-      </div>
-      <div class="info-block">
-        <label>ocs-sr Options</label>
-        <div class="code-box"><span id="ocsOpt">-</span></div>
-      </div>
-      <div class="stat-row"><span>Server Clock</span><span class="mono" id="srvClock">-</span></div>
-      <div class="stat-row"><span>CPU Cores</span><span class="mono" id="cpuVal">-</span></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Host</th>
+            <th>IP Address</th>
+            <th>MAC Address</th>
+            <th>Status</th>
+            <th>Details / Stats</th>
+            <th>Last Seen</th>
+          </tr>
+        </thead>
+        <tbody id="clientsBody">
+          <tr><td colspan="6" class="empty">Waiting for clients to connect...</td></tr>
+        </tbody>
+      </table>
     </div>
   </section>
 
-  <section class="card">
-    <div class="toolbar">
+  <section class="panel">
+    <div class="panel-head">
       <div class="tabs" id="logTabs">
         <button class="tab active" data-src="jobs" onclick="selectLog('jobs')">Client Jobs</button>
-        <button class="tab" data-src="feed" onclick="selectLog('feed')">Lite Server Feed</button>
+        <button class="tab" data-src="feed" onclick="selectLog('feed')">Lite Server</button>
         <button class="tab" data-src="ezio" onclick="selectLog('ezio')">BitTorrent / Ezio</button>
         <button class="tab" data-src="ocsmgrd" onclick="selectLog('ocsmgrd')">ocsmgrd</button>
         <button class="tab" data-src="http" onclick="selectLog('http')">HTTP Access</button>
       </div>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <input id="logFilter" class="input" type="search" placeholder="Filter log lines..." oninput="renderLogLines()">
-        <a id="dlLogBtn" class="btn" href="/api/logs/download?source=jobs" style="text-decoration:none">Download Log</a>
+      <div class="controls">
+        <input id="logFilter" class="input" type="search" placeholder="Filter logs..." oninput="renderLogLines()">
+        <a id="dlLogBtn" class="btn" href="/api/logs/download?source=jobs">Download</a>
       </div>
     </div>
-    <div class="mono" style="font-size:11px;color:var(--muted)" id="logPathLabel">-</div>
-    <div class="log-console" id="logConsole">Loading logs...</div>
+    <div class="panel-body">
+      <div class="log-path" id="logPathLabel">-</div>
+      <div class="log-console" id="logConsole">Loading logs...</div>
+    </div>
   </section>
-</div>
-<div class="toast" id="toast">Copied to clipboard</div>
+</main>
 
 <script>
-let paused = false;
 let currentLog = 'jobs';
 let latestClients = [];
 let latestLogLines = [];
@@ -962,31 +959,6 @@ function fmtUptime(sec) {
   return (h > 0 ? h + 'h ' : '') + String(m).padStart(2,'0') + 'm ' + String(s).padStart(2,'0') + 's';
 }
 
-function showToast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 1600);
-}
-
-function copyText(elId) {
-  const txt = document.getElementById(elId).textContent;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(() => showToast('Copied!'));
-  } else {
-    const ta = document.createElement('textarea');
-    ta.value = txt; document.body.appendChild(ta); ta.select();
-    document.execCommand('copy'); document.body.removeChild(ta);
-    showToast('Copied!');
-  }
-}
-
-function togglePause() {
-  paused = !paused;
-  document.getElementById('pauseBtn').textContent = paused ? 'Resume' : 'Pause';
-  document.getElementById('liveText').textContent = paused ? 'PAUSED' : 'LIVE';
-}
-
 function drawSparkline(history) {
   const canvas = document.getElementById('netCanvas');
   const ctx = canvas.getContext('2d');
@@ -1000,13 +972,13 @@ function drawSparkline(history) {
     const y = h - ((p.tx_mbps || 0) / maxVal) * (h - 6) - 3;
     if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
-  ctx.strokeStyle = '#38bdf8';
+  ctx.strokeStyle = '#f58220';
   ctx.lineWidth = 2;
   ctx.stroke();
   ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, 'rgba(56, 189, 248, 0.28)');
-  grad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
+  grad.addColorStop(0, 'rgba(245, 130, 32, 0.28)');
+  grad.addColorStop(1, 'rgba(245, 130, 32, 0.02)');
   ctx.fillStyle = grad;
   ctx.fill();
 }
@@ -1030,7 +1002,7 @@ function renderClients() {
       <td class="mono">${esc(c.ip)}</td>
       <td class="mono" style="color:var(--muted)">${esc(c.mac)}</td>
       <td><span class="badge ${esc(c.status)}">${esc(c.status)}</span></td>
-      <td class="mono" style="color:#cbd5e1">${esc(c.stats)}</td>
+      <td class="mono">${esc(c.stats)}</td>
       <td class="mono" style="color:var(--muted)">${esc(c.last_seen)}</td>
     </tr>
   `).join('');
@@ -1055,23 +1027,20 @@ function selectLog(src) {
 }
 
 async function fetchStatus() {
-  if (paused) return;
   try {
     const res = await fetch('/api/status', { cache: 'no-store' });
     const d = await res.json();
 
     const badge = document.getElementById('liveBadge');
-    badge.className = 'pill ' + (d.demo ? 'demo' : 'live');
-    document.getElementById('liveText').textContent = d.demo ? 'DEMO MODE' : 'LIVE';
+    badge.className = 'nav-pill ' + (d.demo ? 'demo' : 'live');
+    document.getElementById('liveText').textContent = d.demo ? 'DEMO' : 'LIVE';
     document.getElementById('protoBadge').textContent = d.job.protocol || 'standby';
     document.getElementById('srvIpPill').textContent = 'IP: ' + d.server_ip;
     document.getElementById('uptimePill').textContent = 'UP: ' + fmtUptime(d.system.uptime_sec);
 
-    document.getElementById('ifaceTag').textContent = d.network.iface;
-    document.getElementById('txVal').textContent = Number(d.network.tx_mbps || 0).toFixed(1);
-    document.getElementById('netSub').textContent =
-      `RX: ${Number(d.network.rx_mbps || 0).toFixed(1)} Mbps · Sent: ${fmtBytes(d.network.tx_total_bytes)}`;
-    drawSparkline(d.network.history);
+    document.getElementById('actionTag').textContent = d.job.action;
+    document.getElementById('imgVal').textContent = d.job.image;
+    document.getElementById('devSub').textContent = 'Target: ' + d.job.target_dev;
 
     const pct = d.summary.total > 0 ? Math.round((d.summary.completed / d.summary.total) * 100) : 0;
     document.getElementById('pctTag').textContent = pct + '%';
@@ -1082,9 +1051,11 @@ async function fetchStatus() {
       (d.summary.failed ? ` · ${d.summary.failed} failed` : '');
     document.getElementById('progressFill').style.width = pct + '%';
 
-    document.getElementById('actionTag').textContent = d.job.action;
-    document.getElementById('imgVal').textContent = d.job.image;
-    document.getElementById('devSub').textContent = 'Target disk: ' + d.job.target_dev;
+    document.getElementById('ifaceTag').textContent = d.network.iface;
+    document.getElementById('txVal').textContent = Number(d.network.tx_mbps || 0).toFixed(1);
+    document.getElementById('netSub').textContent =
+      `RX: ${Number(d.network.rx_mbps || 0).toFixed(1)} Mbps · Sent: ${fmtBytes(d.network.tx_total_bytes)}`;
+    drawSparkline(d.network.history);
 
     document.getElementById('loadTag').textContent = 'load ' + d.system.load_1m;
     document.getElementById('memVal').textContent = `${Math.round(d.system.mem_used_mb)} / ${Math.round(d.system.mem_total_mb)}`;
@@ -1092,13 +1063,6 @@ async function fetchStatus() {
     document.getElementById('svcGrid').innerHTML = Object.entries(d.services).map(
       ([k, v]) => `<span class="svc-tag ${v ? 'on' : ''}">${esc(k)}: ${v ? 'ON' : 'off'}</span>`
     ).join('');
-
-    document.getElementById('joinIp').textContent = d.server_ip;
-    document.getElementById('bootParam').textContent = d.job.client_boot_cmd;
-    document.getElementById('confUrl').textContent = d.job.config_url;
-    document.getElementById('ocsOpt').textContent = d.job.ocs_sr_opt || '(interactive mode)';
-    document.getElementById('srvClock').textContent = d.server_time;
-    document.getElementById('cpuVal').textContent = d.system.cpu_count;
 
     latestClients = d.clients || [];
     renderClients();
@@ -1108,7 +1072,6 @@ async function fetchStatus() {
 }
 
 async function fetchLogs() {
-  if (paused) return;
   try {
     const res = await fetch('/api/logs?source=' + encodeURIComponent(currentLog) + '&lines=250', { cache: 'no-store' });
     const d = await res.json();
@@ -1127,6 +1090,7 @@ setInterval(fetchLogs, 3000);
 </html>
 """
 
+################################## END OF STATIC HTML TEMPLATE ##################################
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
