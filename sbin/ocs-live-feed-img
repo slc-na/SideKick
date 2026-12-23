@@ -865,6 +865,8 @@ stop_nat_service() {
   echo 0 > /proc/sys/net/ipv4/ip_forward
 } # end of stop_nat_service
 #
+
+#run web service for sidekick monitor
 start_sidekick_web_service() {
   local web_port="${sidekick_web_port:-8080}"
   local web_pidfile="/run/sidekick-web.pid"
@@ -900,7 +902,8 @@ stop_sidekick_web_service() {
     fi
     rm -f "$web_pidfile"
   fi
-} # end of stop_sidekick_web_service
+} 
+# end of stop_sidekick_web_service
 #
 configure_net_and_dhcp_mode(){
   # If network setting is not configured. Ask
