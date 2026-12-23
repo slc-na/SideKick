@@ -79,7 +79,7 @@ task_run_restoring() {
   fi
   if [ -z "$cast_srv" ]; then
     [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
-    echo "No Clonezilla live lite server was assigned or found!" | tee -a ${OCS_LOGFILE}
+    echo "No SideKick Lite Server was assigned or found!" | tee -a ${OCS_LOGFILE}
     [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
     echo "$msg_program_stop!" | tee -a ${OCS_LOGFILE}
     exit 1

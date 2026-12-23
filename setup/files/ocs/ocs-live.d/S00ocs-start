@@ -2,4 +2,4 @@
 # Create a tag dir for clonezilla
 mkdir -p /var/lib/clonezilla/
 
-echo "Starting to prepare Clonezilla live env..."
+echo "Starting to prepare SideKick live env..."

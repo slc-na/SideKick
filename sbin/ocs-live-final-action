@@ -66,7 +66,7 @@ ask_final_action() {
     
     final_action_flag=1
     while [ "$final_action_flag" -ne 0 ]; do
-      $DIA --default-item "cmd" --nocancel --backtitle "Free Software Labs, NCHC, Taiwan" --title  \
+      $DIA --default-item "cmd" --nocancel --backtitle "$msg_nchc_free_software_labs" --title  \
       "Choose mode" --menu "$msg_clone_finished_choose_to:" \
       0 0 0 \
       poweroff "$msg_poweroff" \
@@ -113,7 +113,7 @@ do_ocs_live_run_final() {
        else
          echo "Keep the mounted image repository $ocsroot..."
        fi
-       echo -n 'Run Clonezilla live again... '
+       echo -n 'Run SideKick live again... '
        # since we are not in login shell, it's useless to use "exit" or "logout" to force logout bash. Use kill to terminate the login shell in tty1. The clonezilla live main menu will be run again.
        if [ -n "$ocs_live_run_tty" ]; then
          # ocs_live_run_tty is like: /dev/tty2, /dev/pts/2 (very unlikely)

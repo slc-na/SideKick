@@ -13609,7 +13609,7 @@ check_if_tty_the_specified_one_and_continue() {
   $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
   "$msg_start_clonezilla" --menu "$msg_start_clonezilla_or_enter_shell\n$msg_choose_mode:" \
   0 0 0 $DIA_ESC \
-  "Start_Clonezilla" "$msg_start_clonezilla" \
+  "Start_SideKick"   "$msg_start_clonezilla" \
   "Enter_shell"      "$msg_enter_cml" \
   2> $TMP
   ocslivemode="$(cat $TMP)"
@@ -13617,8 +13617,8 @@ check_if_tty_the_specified_one_and_continue() {
   [ -f "$TMP" ] && rm -f $TMP
   
   case "$ocslivemode" in
-    "Start_Clonezilla") 
-      echo "Start Clonezilla now..." ;;
+    "Start_SideKick"|"Start_Clonezilla") 
+      echo "Start SideKick now..." ;;
     "Enter_shell"|"") exit 99 ;;
   esac
 } # end of check_if_tty_the_specified_one_and_continue
@@ -19323,7 +19323,7 @@ show_ocs_live_ver() {
   local live_ver
   get_ocs_live_ver
   if [ -n "$live_ver" ]; then
-    echo "Clonezilla live version: $live_ver"
+    echo "SideKick live version: $live_ver"
   else
     [ "$BOOTUP" = "color" ] && $SETCOLOR_FAILURE
     echo "File $LIVE_MEDIA/Clonezilla-Live-Version not found."
@@ -21101,4 +21101,48 @@ umount_zfs_partition() {
 
   return 0
 } # end of umount_zfs_partition
+
+# ========================================================================
+# SideKick Branding Override
+# Wraps DRBL's ask_and_load_lang_set so all TUI backtitles, titles, and
+# user-facing messages display "SideKick" consistently across languages.
+# ========================================================================
+SIDEKICK_BRAND_NAME="${SIDEKICK_BRAND_NAME:-SideKick}"
+SIDEKICK_BACKTITLE="${SIDEKICK_BACKTITLE:-SideKick}"
+
+apply_sidekick_branding() {
+  msg_nchc_free_software_labs="$SIDEKICK_BACKTITLE"
+  msg_nchc_title="$SIDEKICK_BACKTITLE"
+  msg_nchc_clonezilla="$SIDEKICK_BRAND_NAME"
+  clonezilla_client_menu_label_prefix="$SIDEKICK_BRAND_NAME"
+
+  # Rebrand loaded UI message variables (msg_*) while keeping lowercase
+  # command names/paths intact.
+  local _v _val
+  for _v in $(compgen -v msg_); do
+    _val="${!_v}"
+    case "$_val" in
+      *Clonezilla*|*NCHC*|*"Free Software Labs"*)
+        _val="${_val//Clonezilla live/$SIDEKICK_BRAND_NAME}"
+        _val="${_val//Clonezilla Live/$SIDEKICK_BRAND_NAME}"
+        _val="${_val//Clonezilla/$SIDEKICK_BRAND_NAME}"
+        _val="${_val//NCHC Free Software Labs, Taiwan/$SIDEKICK_BACKTITLE}"
+        _val="${_val//Free Software Labs, NCHC, Taiwan/$SIDEKICK_BACKTITLE}"
+        _val="${_val//NCHC/$SIDEKICK_BRAND_NAME}"
+        printf -v "$_v" '%s' "$_val"
+        ;;
+    esac
+  done
+}
+
+if declare -F ask_and_load_lang_set >/dev/null 2>&1 && \
+   ! declare -F _drbl_orig_ask_and_load_lang_set >/dev/null 2>&1; then
+  eval "_drbl_orig_$(declare -f ask_and_load_lang_set)"
+  ask_and_load_lang_set() {
+    _drbl_orig_ask_and_load_lang_set "$@"
+    local _rc=$?
+    apply_sidekick_branding
+    return $_rc
+  }
+fi
 

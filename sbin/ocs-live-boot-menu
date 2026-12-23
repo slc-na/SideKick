@@ -20,7 +20,7 @@ TIMEOUT_DEF="300"
 OP_HD_DEV_GRUB_DEF="hd0"
 OP_PART_NO_GRUB_DEF="0"
 OUTPUT_DEV_GRUB_DEF="/dev/sda1"
-OUTPUT_TITLE_DEF="Clonezilla live"
+OUTPUT_TITLE_DEF="SideKick"
 GPARTED_LIVE_MAINTAINER="Steven Shiau"
 # ocs_logo_img_png is loaded from drbl.conf
 BGIMG_FILE_DEF="$ocs_logo_img_png"
@@ -1139,12 +1139,12 @@ boot_param_rm_nomodeset="$(echo $boot_param | sed -r -e "s/[[:space:]]*nomodeset
 #
 now_year="$(LC_ALL=C date +%Y)"
 now_GMT="$(LC_ALL=en_US.UTF-8 TZ='Europe/London' date +%c)"
-if [ -n "$(echo $output_title | grep -i clonezilla)" ]; then
-  boot_menu_txt_say_pkg="Clonezilla, the OpenSource Clone System."
-  boot_menu_txt_say_org="NCHC Free Software Labs, Taiwan."
-  project_url="clonezilla.org, clonezilla.nchc.org.tw"
-  boot_menu_pkg_ver_cpright="* Clonezilla live version: $version_no. (C) 2003-${now_year}, NCHC, Taiwan"
-  boot_menu_pkg_disclaimer="* Disclaimer: Clonezilla comes with ABSOLUTELY NO WARRANTY"
+if [ -n "$(echo $output_title | grep -iE 'sidekick|clonezilla')" ]; then
+  boot_menu_txt_say_pkg="SideKick (based on Clonezilla, the OpenSource Clone System)."
+  boot_menu_txt_say_org="SideKick"
+  project_url="SideKick"
+  boot_menu_pkg_ver_cpright="* SideKick version: $version_no. (Based on Clonezilla, (C) 2003-${now_year} NCHC, Taiwan)"
+  boot_menu_pkg_disclaimer="* Disclaimer: SideKick comes with ABSOLUTELY NO WARRANTY"
 elif [ -n "$(echo $output_title | grep -i drbl)" ]; then
   boot_menu_txt_say_pkg="DRBL (Diskless Remote Boot in Linux)."
   boot_menu_txt_say_org="NCHC Free Software Labs, Taiwan."
