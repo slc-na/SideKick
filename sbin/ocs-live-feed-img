@@ -108,7 +108,7 @@ ask_start_or_stop_mode() {
   TMP="$(mktemp /tmp/ocsmode.XXXXXX)"
   trap "[ -f "$TMP" ] && rm -f $TMP" HUP INT QUIT TERM EXIT
   $DIA --backtitle "$msg_nchc_free_software_labs" --title  \
-  "Clonezilla live Lite server" --menu "$msg_ocs_live_lite_server_des\n$msg_choose_mode:" \
+  "SideKick Lite Server" --menu "$msg_ocs_live_lite_server_des\n$msg_choose_mode:" \
   0 0 0 $DIA_ESC \
   "start"  "$msg_start_clonezilla_live_lite_server" \
   "stop"   "$msg_stop_clonezilla_live_lite_server" \
@@ -694,8 +694,8 @@ gen_ocs_live_netboot_conf() {
     # massive-deployment mode
     # PXE linux can show prompt about Clonezilla live version using "TEXT HELP", but grub netboot does not.
     # Hence we add $live_ver for grub netboot.
-    set-default-pxe-img -i "Clonezilla-live" -c $PXE_CONF -l "Clonezilla live: $massive_deploy_mode restore $target_dir"
-    set-default-grub-efi-img -i "clonezilla-live-client" -c $GRUB_CONF -l "Clonezilla live $live_ver: $massive_deploy_mode restore $target_dir"
+    set-default-pxe-img -i "Clonezilla-live" -c $PXE_CONF -l "SideKick: $massive_deploy_mode restore $target_dir"
+    set-default-grub-efi-img -i "clonezilla-live-client" -c $GRUB_CONF -l "SideKick $live_ver: $massive_deploy_mode restore $target_dir"
   else
     # interactive-client mode
     set-default-pxe-img -i "Clonezilla-live" -c $PXE_CONF
@@ -808,8 +808,8 @@ gen_ocs_live_netboot_conf() {
 
   # Overwrite the default background photo
   cp -a $DRBL_SCRIPT_PATH/image/ocswp-grub2.png $pxecfg_pd/drblwp.png
-  # Switch the menu title to Clonezilla
-  perl -pi -e "s|^MENU TITLE.*|MENU TITLE Clonezilla \(https://clonezilla.org\)|g" $PXELINUX_DIR/default
+  # Switch the menu title to SideKick
+  perl -pi -e "s|^MENU TITLE.*|MENU TITLE SideKick|g" $PXELINUX_DIR/default
   # For UEFI boot, there is no menu title so we do not switch anything.
 
   # For UEFI HTTP Boot, link grub.cfg in the parent directory where boot*.efi lies,
@@ -864,6 +864,44 @@ stop_nat_service() {
   # Disable IP forwarding
   echo 0 > /proc/sys/net/ipv4/ip_forward
 } # end of stop_nat_service
+#
+start_sidekick_web_service() {
+  local web_port="${sidekick_web_port:-8080}"
+  local web_pidfile="/run/sidekick-web.pid"
+  local web_log="$ocs_log_dir/sidekick-web.log"
+  local web_mode="${massive_deploy_mode:-$ls_client_mode}"
+
+  [ "${sidekick_web_enable:-yes}" != "yes" ] && return 0
+  if ! command -v sidekick-web >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    return 0
+  fi
+
+  stop_sidekick_web_service
+  mkdir -p "$ocs_log_dir"
+  nohup sidekick-web \
+    --host 0.0.0.0 \
+    --port "$web_port" \
+    --iface "${eth_for_deploy_packet:-}" \
+    --server-ip "${cast_srv_ip:-}" \
+    --mode "${web_mode:-}" \
+    --pidfile "$web_pidfile" \
+    </dev/null >"$web_log" 2>&1 &
+  echo "Started SideKick Web Monitor at http://${cast_srv_ip}:${web_port}/" | tee -a "${OCS_LOGFILE}"
+} # end of start_sidekick_web_service
+#
+stop_sidekick_web_service() {
+  local web_pidfile="/run/sidekick-web.pid"
+  local web_pid=""
+  if [ -f "$web_pidfile" ]; then
+    web_pid="$(cat "$web_pidfile" 2>/dev/null)"
+    if [ -n "$web_pid" ] && kill -0 "$web_pid" 2>/dev/null; then
+      kill "$web_pid" 2>/dev/null || true
+      sleep 0.5
+      kill -9 "$web_pid" 2>/dev/null || true
+    fi
+    rm -f "$web_pidfile"
+  fi
+} # end of stop_sidekick_web_service
 #
 configure_net_and_dhcp_mode(){
   # If network setting is not configured. Ask
@@ -1751,7 +1789,7 @@ CLIENT_END
     echo $msg_delimiter_star_line
   elif [ "$ls_client_mode"  = "interactive-client" ]; then
     # Interactive mode for clients.
-    echo "Starting network booting mechanism for clients to enter Clonezilla live interactive mode..."
+    echo "Starting network booting mechanism for clients to enter SideKick interactive mode..."
     # cast_srv_ip is required for generating uEFI netboot, a workaround for tftp to fix the dnsmasq issue for uEFI network boot clients. Check "drbl-gen-grub-efi-nb -t $cast_srv_ip" in function gen_ocs_live_netboot_conf
     get_cast_srv_ip
   else
@@ -1771,6 +1809,9 @@ CLIENT_END
       *)         lighttpd -f /etc/lighttpd/lighttpd.conf | tee -a ${OCS_LOGFILE};;
     esac
   fi
+
+  # Start SideKick Web Monitor alongside Lite Server
+  start_sidekick_web_service
 
   # Prepare netboot required files and services
   case "$ocs_litesrv_netmode" in
@@ -1826,6 +1867,9 @@ CLIENT_END
   esac
   echo "$msg_boot_client_with_same_version_clonezilla_live: $cast_srv_ip" | tee -a ${OCS_LOGFILE}
   echo "$msg_append_parameter_for_unattended_mode: locales=en_US.UTF-8 keyboard-layouts=us ocs_live_run=\"ocs-live-get-img $cast_srv_ip\"" | tee -a ${OCS_LOGFILE}
+  if [ "${sidekick_web_enable:-yes}" = "yes" ] && command -v sidekick-web >/dev/null 2>&1; then
+    echo "SideKick Web Monitor URL: http://${cast_srv_ip}:${sidekick_web_port:-8080}/" | tee -a ${OCS_LOGFILE}
+  fi
   [ "$BOOTUP" = "color" ] && $SETCOLOR_NORMAL
 
   # We have to wait for udp-sender/ezio to finish so that when CJK locales uses fbterm/jfbterm, udp-sender/ezio won't be terminated due to fbterm/jfbterm is finished.
@@ -1874,6 +1918,7 @@ task_stop_feed_img_for_cast() {
     clean_stale_node_pxe_cfg
     clean_stale_node_grub_efi_cfg
   fi
+  stop_sidekick_web_service
   systemctl stop dnsmasq
   systemctl stop lighttpd
   stop_nat_service
